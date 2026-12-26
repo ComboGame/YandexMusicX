@@ -1,0 +1,140 @@
+package ru.combogame.yamusicx.data.yandex
+
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
+import org.json.JSONArray
+import org.json.JSONObject
+
+data class Song(
+    val id: String, val title: String, val artist: String, val duration: Long = 0,
+    val cover: String? = null, val album: String? = null, val artistId: String? = null,
+    val explicit: Boolean = false, val genre: String? = null, val albumName: String? = null,
+    val batch: String? = null,
+)
+
+data class Section(val type: String, val id: String, val name: String, val by: String, val cover: String?)
+data class Results(
+    val tracks: List<Song> = emptyList(),
+    val albums: List<Section> = emptyList(),
+    val artists: List<Section> = emptyList(),
+    val playlists: List<Section> = emptyList()
+)
+
+internal fun JSONArray?.objects() = if (this == null) emptyList() else (0 until length()).mapNotNull { optJSONObject(it) }
+private fun JSONObject.str(key: String) = if (isNull(key)) null else optString(key).trim().takeIf { it.isNotBlank() }
+private fun JSONObject.id() = str("id")?.substringBefore(':')?.takeIf { it.matches(Regex("[0-9]{1,20}")) }
+private fun JSONObject.artists() = optJSONArray("artists").objects().mapNotNull { it.str("name") }.joinToString(", ")
+
+private fun JSONObject.art(): String? {
+    val cover = optJSONObject("cover")
+    val raw = str("coverUri") ?: cover?.str("uri") ?: cover?.optJSONArray("itemsUri")?.optString(0)
+        ?: str("ogImage") ?: return null
+    val url = ("https://" + raw.removePrefix("https://").removePrefix("//").replace("%%","400x400")).toHttpUrlOrNull() ?: return null
+    return url.takeIf { it.host in setOf("avatars.yandex.net","avatars.mds.yandex.net","avatars.yandex.ru")
+        && it.username.isEmpty() && it.password.isEmpty() && it.port == 443 }?.toString()
+}
+
+fun song(data: JSONObject): Song? {
+    val item = data.optJSONObject("track") ?: data
+    if (!item.optBoolean("available",true)) return null
+    val album = item.optJSONArray("albums")?.optJSONObject(0)
+    val version = item.str("version")
+    val title = item.str("title") ?: return null
+    return Song(item.id() ?: return null, if (version == null) title else "$title ($version)",
+        item.artists().ifBlank { "Неизвестный исполнитель" },item.optLong("durationMs").coerceAtLeast(0),
+        item.art() ?: album?.art(), album?.id(), item.optJSONArray("artists")?.optJSONObject(0)?.id(),
+        item.str("contentWarning") == "explicit" || album?.str("contentWarning") == "explicit", album?.str("genre"),album?.str("title"))
+}
+
+fun songs(items: JSONArray?) = items.objects().mapNotNull(::song)
+
+internal fun sections(items: JSONArray?, type: String): List<Section> = items.objects().mapNotNull { raw ->
+    val o = raw.optJSONObject(type) ?: raw
+    val id = if (type == "playlist") {
+        val uid = o.optLong("uid",o.optJSONObject("owner")?.optLong("uid") ?: 0)
+        val kind = o.optLong("kind")
+        if (uid <= 0 || kind <= 0) return@mapNotNull null
+        "$uid/$kind"
+    } else o.id() ?: return@mapNotNull null
+    Section(type,id,o.str("title") ?: o.str("name") ?: return@mapNotNull null,
+        when(type) {
+            "artist" -> "Исполнитель"
+            "playlist" -> o.optJSONObject("owner")?.str("name") ?: "Плейлист"
+            else -> o.artists()
+        },o.art())
+}
+
+internal fun releaseIds(o: JSONObject): List<String> {
+    val items=o.optJSONArray("newReleases") ?: return emptyList()
+    return (0 until items.length()).mapNotNull { i ->
+        val value = items.optJSONObject(i)?.id() ?: items.optString(i)
+        value.takeIf { it.matches(Regex("[0-9]{1,20}")) }
+    }.distinct()
+}
+
+internal fun searchResult(o: JSONObject) = Results(songs(o.optJSONObject("tracks")?.optJSONArray("results")),
+    sections(o.optJSONObject("albums")?.optJSONArray("results"),"album"),
+    sections(o.optJSONObject("artists")?.optJSONArray("results"),"artist"),
+    sections(o.optJSONObject("playlists")?.optJSONArray("results"),"playlist"))
+
+enum class QualityMode(val label: String) {
+    AUTO("Авто"), AAC("AAC"), MP3("MP3"), FLAC("FLAC"), SAVE("Экономия")
+}
+
+// Only this summary may outlive the request. Never retain signed stream URLs in the UI.
+internal data class StreamOffer(
+    val mode: QualityMode,
+    val bitrate: Int,
+    val available: Map<String, List<Int>>,
+    val reason: String?
+)
+
+internal class Stream(val url: String, val codec: String, val offer: StreamOffer)
+private class Candidate(val url: String, val bitrate: Int, val codec: String)
+internal fun streamChoice(options: JSONArray, limit: Int) =
+    streamChoice(options, if(limit<=128) QualityMode.SAVE else QualityMode.AUTO)
+
+internal fun streamChoice(options: JSONArray, mode: QualityMode): Stream? {
+    val entries = options.objects()
+    val choices = entries.mapNotNull {
+        val codec=it.optString("codec").trim().uppercase()
+        if (it.optBoolean("preview",true) || !it.optBoolean("direct") || codec !in setOf("MP3","AAC","FLAC") ||
+            it.optBoolean("encrypted") || it.optBoolean("drm")) return@mapNotNull null
+        val link = it.optString("downloadInfoUrl").toHttpUrlOrNull() ?: return@mapNotNull null
+        if (!link.isHttps || link.port != 443 || link.username.isNotEmpty() || link.password.isNotEmpty() ||
+            listOf("strm.yandex.net","strm.yandex.ru","storage.yandex.net","storage.yandexcloud.net")
+                .none { allowed -> link.host == allowed || link.host.endsWith(".$allowed") }) return@mapNotNull null
+        Candidate(link.toString(), it.optInt("bitrateInKbps").coerceAtLeast(0),codec)
+    }
+    val best=choices.maxWithOrNull(compareBy<Candidate> { it.codec=="FLAC" }.thenBy { it.bitrate }) ?: return null
+    val available = choices.groupBy { it.codec }.mapValues { (_, variants) ->
+        variants.map { it.bitrate }.filter { it > 0 }.distinct().sortedDescending()
+    }
+    fun select(track: Candidate, reason: String? = null) =
+        Stream(track.url,track.codec,StreamOffer(mode,track.bitrate,available,reason))
+    return when(mode) {
+        QualityMode.AUTO, QualityMode.FLAC -> {
+            val reason = when {
+                best.codec == "FLAC" -> null
+                entries.any { it.optString("codec").trim().equals("flac", ignoreCase = true) } ->
+                    "FLAC указан, но для этой записи нет доступного прямого потока FLAC."
+                else -> "Яндекс не предложил FLAC для этой записи в текущем сеансе."
+            }
+            select(best, reason)
+        }
+        QualityMode.SAVE -> {
+            val known=choices.filter { it.codec!="FLAC" && it.bitrate>0 }
+            known.filter { it.bitrate<=128 }.maxByOrNull { it.bitrate }?.let { return select(it) }
+            val low=known.minByOrNull { it.bitrate } ?: best
+            select(low,"Нет подтверждённого варианта до 128 кбит/с")
+        }
+        else -> {
+            choices.filter { it.codec==mode.name }.maxByOrNull { it.bitrate }?.let { return select(it) }
+            select(best,"${mode.label} недоступен для этой записи")
+        }
+    }
+}
+
+fun freshSongs(batch: List<Song>, recent: List<String>): List<Song> {
+    val seen = recent.toMutableSet()
+    return batch.filter { seen.add(it.id) }
+}

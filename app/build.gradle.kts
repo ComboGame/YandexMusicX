@@ -12,10 +12,10 @@ android {
     defaultConfig {
         applicationId = "ru.combogame.yamusicx"
         minSdk = api
-        ndk { abiFilters += setOf("arm64-v8a", "x86_64") }
+        ndk { abiFilters += setOf("arm64-v8a", "armeabi-v7a", "x86_64") }
         targetSdk = 36
-        versionCode = 1
-        versionName = "0.1.0"
+        versionCode = 14
+        versionName = "0.10.2"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
     buildTypes { debug { applicationIdSuffix = ".debug" } }
@@ -33,7 +33,7 @@ val buildAudio = tasks.register<Exec>("buildAudio") {
     outputs.dir(nativeOutput)
     environment("ANDROID_NDK_HOME", ndkDir.get().asFile)
     environment("CARGO_TARGET_DIR", layout.buildDirectory.dir("cargo").get().asFile)
-    commandLine("cargo", "ndk", "-t", "arm64-v8a", "-t", "x86_64", "--platform", api,
+    commandLine("cargo", "ndk", "-t", "arm64-v8a", "-t", "armeabi-v7a", "-t", "x86_64", "--platform", api,
         "-o", nativeOutput.get().asFile, "build", "--release", "--locked")
 }
 tasks.named("preBuild") { dependsOn(buildAudio) }
@@ -47,6 +47,12 @@ dependencies {
     implementation(libs.navigation)
     implementation(libs.palette)
     implementation(libs.haze)
+    implementation(libs.player)
+    implementation(libs.session)
+    implementation(libs.coil)
+    implementation(libs.network)
+    implementation(libs.okhttp)
+    testImplementation(libs.json)
     testImplementation(libs.junit)
     androidTestImplementation(platform(libs.bom))
     androidTestImplementation(libs.runner)

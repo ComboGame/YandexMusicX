@@ -9,11 +9,11 @@ import ru.combogame.yamusicx.Sample
 import kotlin.math.sin
 import kotlin.random.Random
 
-class Art(sample: Sample) {
-    private val bitmap = landscape(sample)
+class Art(bitmap: Bitmap, sample: Sample? = null) {
+    constructor(sample: Sample) : this(landscape(sample), sample)
     val cover = bitmap.asImageBitmap()
     private val palette = Palette.from(bitmap).maximumColorCount(12).generate()
-    val tint = UiColor(((if (sample == Sample.Eclipse) palette.darkVibrantSwatch else palette.mutedSwatch) ?: palette.dominantSwatch)?.rgb ?: 0xff303035.toInt())
+    val tint = UiColor(((if (sample == null) palette.vibrantSwatch else if (sample == Sample.Eclipse) palette.darkVibrantSwatch else palette.mutedSwatch) ?: palette.dominantSwatch)?.rgb ?: 0xff303035.toInt())
 }
 
 // Deterministic local artwork. Draw once per sample, off the UI thread.

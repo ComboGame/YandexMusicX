@@ -69,3 +69,5 @@ mod tests {
         assert_eq!(inspect(&[1, 0, 0, 128]), 32768);
     }
 }
+mod automix;
+mod effects;

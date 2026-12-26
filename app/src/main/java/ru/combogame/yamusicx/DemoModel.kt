@@ -11,6 +11,14 @@ enum class Sample(val title: String, val artist: String, val duration: String) {
 }
 
 class DemoModel(private val saved: SavedStateHandle) : ViewModel() {
+    val signedIn = androidx.compose.runtime.mutableStateOf<Boolean?>(null)
+    private var needsStart = !saved.contains("tab")
+    val tab = saved.getStateFlow("tab",0)
+    fun startAt(index: Int) { if (needsStart) switchTab(index) }
+    fun switchTab(tab: Int) {
+        needsStart=false
+        saved["tab"] = tab
+    }
     val sample = saved.getStateFlow("sample", Sample.Eclipse)
     fun select(value: Sample) { saved["sample"] = value }
 }

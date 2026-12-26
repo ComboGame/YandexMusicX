@@ -1,0 +1,127 @@
+package ru.combogame.yamusicx.data.yandex
+
+import android.webkit.CookieManager
+import okhttp3.*
+import okhttp3.HttpUrl.Companion.toHttpUrl
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.RequestBody.Companion.toRequestBody
+import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlin.coroutines.resumeWithException
+import kotlin.coroutines.resume
+import org.json.*
+import java.io.IOException
+import java.util.concurrent.TimeUnit
+
+class MusicFailure(val reason: String) : IOException(reason)
+
+object MusicApi {
+    @Volatile var profile: String? = null
+        private set
+    fun selectAccount(uid: String?) {
+        profile = uid?.let { java.util.UUID.nameUUIDFromBytes("profile-$it".toByteArray()).toString() }
+    }
+    private const val base = "https://api.music.yandex.ru/"
+    private val http = OkHttpClient.Builder().followRedirects(false).followSslRedirects(false)
+        .connectTimeout(6,TimeUnit.SECONDS).callTimeout(14,TimeUnit.SECONDS).build()
+
+    // The WebView cookie jar belongs to this app. Never send its contents to artwork or audio hosts.
+    private fun call(path: String, params: Map<String,String>, post: RequestBody? = null): Call {
+        val url = base.toHttpUrl().newBuilder().addPathSegments(path).apply {
+            params.forEach { (key,value) -> addQueryParameter(key,value) }
+        }.build()
+        val request = Request.Builder().url(url).header("Accept","application/json")
+            .header("Accept-Language","ru").header("Origin","https://music.yandex.ru")
+            .header("Referer","https://music.yandex.ru/").apply {
+                CookieManager.getInstance().getCookie(url.toString())?.let { header("Cookie",it) }
+                if (post != null) post(post)
+            }.build()
+        return http.newCall(request)
+    }
+
+    private fun request(path: String, params: Map<String,String> = emptyMap(), post: RequestBody? = null): Any =
+        result(call(path,params,post).execute())
+
+    private fun result(response: Response): Any {
+        response.use { r ->
+            if (!r.isSuccessful) throw MusicFailure(when(r.code) {
+                401 -> "Сеанс истёк. Войдите в Яндекс ID снова"
+                403 -> "Яндекс не разрешил эту операцию"
+                404 -> "Запись недоступна"
+                429 -> "Слишком много запросов. Попробуйте позже"
+                else -> "Яндекс Музыка не ответила (код ${r.code})"
+            })
+            return JSONObject(r.body.string()).opt("result") ?: throw MusicFailure("Яндекс не вернул данные")
+        }
+    }
+
+    private fun get(path: String, vararg params: Pair<String,String>) = request(path,params.toMap()) as JSONObject
+    fun account(): String? = get("account/status").optJSONObject("account")?.optLong("uid")?.takeIf { it > 0 }?.toString()
+    fun releases(): List<Section> {
+        val ids=releaseIds(get("landing3/new-releases")).take(32)
+        if(ids.isEmpty()) return emptyList()
+        val post=FormBody.Builder().add("album-ids",ids.joinToString(",")).build()
+        return sections(request("albums",post=post) as JSONArray,"album")
+    }
+    fun chart() = songs(get("landing3/chart").getJSONObject("chart").getJSONArray("tracks"))
+    private suspend fun asyncGet(path: String,params: Map<String,String>): JSONObject = suspendCancellableCoroutine { continuation ->
+        val call=call(path,params)
+        continuation.invokeOnCancellation { call.cancel() }
+        call.enqueue(object: Callback {
+            override fun onFailure(call: Call,e: IOException) = continuation.resumeWithException(e)
+            override fun onResponse(call: Call,response: Response) {
+                continuation.resumeWith(runCatching { result(response) as JSONObject })
+            }
+        })
+    }
+
+    suspend fun search(query: String, page: Int = 0) = searchResult(asyncGet("search",mapOf(
+        "text" to query,"page" to "$page","type" to "all","nocorrect" to "false")))
+    fun similar(id: String) = songs(get("tracks/$id/similar").optJSONArray("similarTracks"))
+    fun tracks(ids: List<String>): List<Song> {
+        if (ids.isEmpty()) return emptyList()
+        val body = FormBody.Builder().add("track-ids",ids.joinToString(",")).build()
+        val found = songs(request("tracks",post=body) as JSONArray).associateBy { it.id }
+        return ids.mapNotNull { found[it.substringBefore(':')] }
+    }
+
+    fun likedIds(uid: String) = get("users/$uid/likes/tracks").getJSONObject("library").getJSONArray("tracks")
+        .objects().mapNotNull { it.optString("id").takeIf { v -> v.matches(Regex("[0-9]{1,20}")) } }
+    fun like(uid: String, id: String, add: Boolean) {
+        val op = if (add) "add-multiple" else "remove"
+        request("users/$uid/likes/tracks/$op",post=FormBody.Builder().add("track-ids",id).build())
+    }
+    fun playlists(uid: String) = sections(request("users/$uid/playlists/list") as JSONArray,"playlist")
+    fun content(s: Section,page: Int = 0): List<Song> = when (s.type) {
+        "artist" -> songs(get("artists/${s.id}/tracks","page" to page.toString(),"page-size" to "100").optJSONArray("tracks"))
+        "album" -> get("albums/${s.id}/with-tracks").getJSONArray("volumes").let { volumes ->
+            (0 until volumes.length()).flatMap { songs(volumes.optJSONArray(it)) }
+        }
+        "playlist" -> songs(get("users/${s.id.substringBefore('/')}/playlists/${s.id.substringAfter('/')}","rich-tracks" to "true").optJSONArray("tracks"))
+        else -> emptyList()
+    }
+
+    suspend fun wave(station: String, queue: List<String> = emptyList()): List<Song> {
+        require(station.matches(Regex("[a-z]+:[A-Za-z0-9_-]+")))
+        val params = mutableMapOf("settings2" to "true")
+        if (queue.isNotEmpty()) params["queue"] = queue.takeLast(20).joinToString(",")
+        val page=asyncGet("rotor/station/$station/tracks",params)
+        val batch=page.optString("batchId").takeIf { it.isNotBlank() && it!="null" }
+        return songs(page.optJSONArray("sequence")).map { it.copy(batch=batch) }
+    }
+
+    internal fun feedback(event: WaveEvent) {
+        require(event.station.matches(Regex("[a-z]+:[A-Za-z0-9_-]+")))
+        val body=event.json().toString().toRequestBody("application/json".toMediaType())
+        request("rotor/station/${event.station}/feedback",mapOf("batch-id" to event.batch),body)
+    }
+
+    fun lyrics(id: String) = get("tracks/$id/supplement").optJSONObject("lyrics")?.optString("fullLyrics")?.takeIf { it.isNotBlank() }
+
+    internal fun resolve(id: String, quality: QualityMode): Stream {
+        if (!id.matches(Regex("[0-9]{1,20}"))) throw MusicFailure("Некорректный трек")
+        val options = request("tracks/$id/download-info", mapOf("direct" to "true")) as JSONArray
+        return streamChoice(options, quality) ?: throw MusicFailure(
+            if (options.objects().any { it.optBoolean("preview") }) "Доступен только фрагмент. Проверьте вход и подписку"
+            else "Нет доступного потока для этой записи")
+    }
+}
