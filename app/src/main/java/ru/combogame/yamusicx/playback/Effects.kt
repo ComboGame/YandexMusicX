@@ -25,6 +25,10 @@ internal data class FxSettings(val enabled: Boolean = false, val levels: List<In
     }
 }
 
+internal object WaveLevel {
+    fun current(): Float? = Effects.active?.level?.read()
+}
+
 internal object Effects {
     var selection by mutableStateOf(FxSettings())
         private set
@@ -64,6 +68,7 @@ internal class FxProcessor : BaseAudioProcessor() {
     private val state = ByteBuffer.allocateDirect(52*8).order(ByteOrder.nativeOrder())
     private var epoch = -1
     private var previous = 0L
+    val level = PcmLevel()
     val spectrum = FloatArray(5)
     @Volatile var measuredAt = 0L
     @Volatile var micros = 0L
@@ -82,16 +87,21 @@ internal class FxProcessor : BaseAudioProcessor() {
 
     override fun onFlush(streamMetadata: androidx.media3.common.audio.AudioProcessor.StreamMetadata) {
         clearHistory()
+        level.reset()
         rate = if (isActive) inputAudioFormat.sampleRate else 0
     }
 
-    override fun onReset() { rate = 0 }
+    override fun onReset() {
+        level.reset()
+        rate = 0
+    }
 
     override fun queueInput(inputBuffer: ByteBuffer) {
         val n = inputBuffer.remaining()
         if (n == 0) return
         val out = replaceOutputBuffer(n)
         out.put(inputBuffer).flip()
+        if (Effects.active === this) level.sample(out, inputAudioFormat.channelCount)
         val bits = Effects.controls
         if (epoch != Effects.epoch || (bits == 0L && previous != 0L)) clearHistory()
         previous = bits

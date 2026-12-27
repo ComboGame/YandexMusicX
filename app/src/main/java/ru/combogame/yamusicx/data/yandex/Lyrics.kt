@@ -1,9 +1,12 @@
 package ru.combogame.yamusicx.data.yandex
 
+import kotlinx.coroutines.suspendCancellableCoroutine
 import okhttp3.*
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import org.json.JSONArray
+import java.io.IOException
 import java.util.concurrent.TimeUnit
+import kotlin.coroutines.resumeWithException
 import kotlin.math.abs
 
 data class Line(val time: Long?, val text: String)
@@ -40,22 +43,54 @@ fun parseLyrics(raw: String): List<Line> {
 }
 
 object LyricsLibrary {
-    private val http=OkHttpClient.Builder().callTimeout(10,TimeUnit.SECONDS).followRedirects(false).build()
+    private val http=OkHttpClient.Builder().callTimeout(7,TimeUnit.SECONDS).followRedirects(false).build()
+    private val Song.leadArtist get() = credits.firstOrNull()?.name ?: artist.substringBefore(",").trim()
 
-    // Only on explicit lookup. No account data, cookies or file paths.
-    fun find(song: Song): String? {
+    // This client never shares the account's cookie jar or receives local file metadata.
+    suspend fun find(song: Song): String? {
+        if (song.duration <= 0 || song.artist.isBlank() || song.artist=="Неизвестный исполнитель") return null
         val url="https://lrclib.net/api/search".toHttpUrl().newBuilder()
-            .addQueryParameter("artist_name",song.artist.substringBefore(","))
+            .addQueryParameter("artist_name",song.leadArtist)
             .addQueryParameter("track_name",song.title.substringBefore(" (")).build()
-        val request=Request.Builder().url(url).header("User-Agent","YandexMusicX Android 0.4").build()
-        http.newCall(request).execute().use { r ->
-            if(!r.isSuccessful) throw MusicFailure("LRCLIB сейчас недоступна")
-            val candidates=JSONArray(r.body.string()).objects().filter {
-                abs(it.optDouble("duration",0.0)-song.duration/1000.0)<5 && !it.optBoolean("instrumental")
-            }
-            return listOf("syncedLyrics","plainLyrics").firstNotNullOfOrNull { key ->
-                candidates.firstNotNullOfOrNull { if(it.isNull(key)) null else it.optString(key).ifBlank { null } }
+        val request=Request.Builder().url(url).header("User-Agent","YandexMusicX Android").build()
+        return suspendCancellableCoroutine { continuation ->
+            val call=http.newCall(request)
+            continuation.invokeOnCancellation { call.cancel() }
+            call.enqueue(object: Callback {
+                override fun onFailure(call: Call, e: IOException) = continuation.resumeWithException(e)
+                override fun onResponse(call: Call, response: Response) {
+                    continuation.resumeWith(runCatching {
+                        response.use {
+                            if (!it.isSuccessful || it.body.source().request(2L * 1024 * 1024 + 1))
+                                throw MusicFailure("LRCLIB сейчас недоступна")
+                            select(song, JSONArray(it.body.string()))
+                        }
+                    })
+                }
+            })
+        }
+    }
+
+    internal fun select(song: Song, results: JSONArray): String? {
+        fun normalize(text: String) = text.lowercase().replace('ё','е').filter(Char::isLetterOrDigit)
+        val artist=normalize(song.leadArtist)
+        val title=normalize(song.title)
+        val base=normalize(song.title.substringBefore(" ("))
+        if (artist.isEmpty() || base.isEmpty() || song.duration<=0) return null
+        val candidates=results.objects().filter {
+            !it.optBoolean("instrumental") && abs(it.optDouble("duration",Double.NaN)-song.duration/1000.0)<5 &&
+                it.optString("artistName").let { name -> normalize(name)==artist || normalize(name.substringBefore(","))==artist } &&
+                normalize(it.optString("trackName")) in listOf(title,base)
+        }.sortedWith(compareBy({ normalize(it.optString("trackName"))!=title },
+            { abs(it.optDouble("duration")-song.duration/1000.0) }))
+        for (field in listOf("syncedLyrics","plainLyrics")) {
+            for (candidate in candidates) {
+                val value=candidate.opt(field) as? String ?: continue
+                val raw=runCatching { readLyrics(value.byteInputStream()) }.getOrNull() ?: continue
+                if (field=="plainLyrics" || parseLyrics(raw).any { it.time!=null && it.text.isNotBlank() })
+                    return raw
             }
         }
+        return null
     }
 }

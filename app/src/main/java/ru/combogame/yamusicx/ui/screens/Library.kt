@@ -223,8 +223,8 @@ fun SearchPage(ui: MusicUi, top: Dp, bottom: Dp) {
 }
 
 @Composable
-private fun SectionRow(ui: MusicUi, section: Section) {
-    Row(Modifier.fillMaxWidth().clickable { ui.detail=section }.padding(16.dp,7.dp),verticalAlignment=Alignment.CenterVertically) {
+internal fun SectionRow(ui: MusicUi, section: Section, choose: () -> Unit = { ui.detail=section }) {
+    Row(Modifier.fillMaxWidth().clickable(onClick=choose).padding(16.dp,7.dp),verticalAlignment=Alignment.CenterVertically) {
         Artwork(section.cover,Modifier.size(58.dp),radius=if(section.type=="artist") 29.dp else 11.dp)
         Column(Modifier.weight(1f).padding(horizontal=14.dp)) {
             Text(section.name,maxLines=2,overflow=TextOverflow.Ellipsis)
@@ -471,6 +471,17 @@ fun DetailPage(ui:MusicUi,s:Section,top:Dp,bottom:Dp) {
     var more by remember(s) { mutableStateOf(false) }
     var loading by remember(s) { mutableStateOf(false) }
     val lib=ui.library
+    val artist=s.type=="artist"
+    var expanded by rememberSaveable(s) { mutableStateOf(false) }
+    var profile by remember(s) { mutableStateOf<ArtistProfile?>(null) }
+    var profileError by remember(s) { mutableStateOf<String?>(null) }
+    var profileRetry by remember(s) { mutableIntStateOf(0) }
+    if (artist) LaunchedEffect(s,profileRetry) {
+        lib.loadFollowedArtists()
+        profileError=null
+        try { profile=withContext(Dispatchers.IO) { MusicApi.artist(s.id) } }
+        catch(e:Exception) { profileError=e.hint() }
+    }
     LaunchedEffect(s,retry,page) {
         loading=true
         error=null
@@ -484,25 +495,34 @@ fun DetailPage(ui:MusicUi,s:Section,top:Dp,bottom:Dp) {
             }
             val old=list.orEmpty()
             list=if(page==0) batch else (old+batch).distinctBy { it.id }
-            more=s.type=="artist" && batch.isNotEmpty() && list.orEmpty().size>old.size
+            more=artist && batch.isNotEmpty() && list.orEmpty().size>old.size
         } catch(e:Exception) { error=e.hint() } finally { loading=false }
     }
     BackHandler(search) { search=false; filter="" }
     Column(Modifier.fillMaxSize().padding(top=top).imePadding()) {
         Row(Modifier.padding(horizontal=4.dp),verticalAlignment=Alignment.CenterVertically) {
-            Control(Icons.AutoMirrored.Rounded.ArrowBack,"Назад") { ui.detail=null }
-            Text(s.name,Modifier.weight(1f),fontSize=19.sp,fontWeight=FontWeight.SemiBold,maxLines=1,overflow=TextOverflow.Ellipsis)
+            Control(Icons.AutoMirrored.Rounded.ArrowBack,"Назад",action=ui::backDetail)
+            Text(if(artist && !search) "Исполнитель" else s.name,Modifier.weight(1f),fontSize=19.sp,
+                fontWeight=FontWeight.SemiBold,maxLines=1,overflow=TextOverflow.Ellipsis)
             if(s.type!="lists" && s.type!="releases") Control(Icons.Rounded.Search,"В списке") { search=!search; filter="" }
         }
         if(search) SearchBar(filter,"Поиск по трекам",{ filter=it })
-        val shown = remember(list,filter) { list.orEmpty().filter { it.title.contains(filter,true) || it.artist.contains(filter,true) } }
-        LazyColumn(contentPadding=PaddingValues(bottom=bottom)) {
+        val tracks = list.orEmpty().ifEmpty { profile?.popular.orEmpty() }
+        val shown = remember(tracks,filter) { tracks.filter { it.title.contains(filter,true) || it.artist.contains(filter,true) } }
+        val state = rememberLazyListState()
+        val preview = artist && !search && !expanded && shown.size > 5
+        LazyColumn(state=state,contentPadding=PaddingValues(bottom=bottom)) {
+            if (artist && !search) {
+                item { ArtistHero(ui,profile?.artist ?: s,profile?.likes,shown,state) }
+                if (profileError!=null) item { Message(profileError.orEmpty(),"Обновить карточку") { profileRetry++ } }
+                if (shown.isNotEmpty()) item { Header("Треки") }
+            }
             when {
                 s.type=="myAlbums" || s.type=="myArtists" -> {
                     val albums = s.type=="myAlbums"
                     val entries = lib.likes.mapNotNull { song ->
                         if (albums) song.album?.let { Section("album",it,song.albumName ?: song.title,song.artist,song.cover) }
-                        else song.artistId?.let { Section("artist",it,song.artist.substringBefore(","),"Исполнитель",song.cover) }
+                        else song.credits.firstOrNull() ?: song.artistId?.let { Section("artist",it,song.artist.substringBefore(","),"Исполнитель",null) }
                     }.distinctBy { it.id }.filter { it.name.contains(filter,true) || it.by.contains(filter,true) }
                     items(entries) { SectionRow(ui,it) }
                     if(entries.isEmpty()) item { Message("Ничего не найдено") }
@@ -513,26 +533,17 @@ fun DetailPage(ui:MusicUi,s:Section,top:Dp,bottom:Dp) {
                     items(lib.playlists) { SectionRow(ui,it) }
                     if(lib.playlists.isEmpty()) item { Message(lib.listsError ?: "Плейлистов пока нет","Обновить",lib::loadLists) }
                 }
-                list==null -> item { LoadingOrRetry(error) { retry++ } }
+                list==null && shown.isEmpty() -> item { LoadingOrRetry(error) { retry++ } }
                 shown.isEmpty() -> item {
                     if(filter.isNotBlank()) Message("Ничего не найдено","Сбросить поиск") { filter="" }
                     else Message("Здесь пока нет доступных треков","Обновить") { page=0; retry++ }
                 }
                 else -> {
-                    if (!search && s.type!="chart") item {
+                    if (!search && s.type!="chart" && !artist) item {
                         Column(Modifier.fillMaxWidth().padding(16.dp),horizontalAlignment=Alignment.CenterHorizontally) {
-                            Artwork(s.cover ?: shown.first().cover,Modifier.size(174.dp),radius=if(s.type=="artist") 87.dp else 14.dp)
+                            Artwork(s.cover ?: shown.first().cover,Modifier.size(174.dp),radius=14.dp)
                             Text(s.name,Modifier.padding(top=12.dp),fontWeight=FontWeight.SemiBold,fontSize=21.sp,maxLines=2)
                             Text(s.by,color=Muted)
-                            if(s.type=="artist") {
-                                val albums=shown.mapNotNull { track -> track.album?.let {
-                                    Section("album",it,track.albumName ?: track.title,track.artist,track.cover)
-                                } }.distinctBy { it.id }
-                                if(albums.isNotEmpty()) {
-                                    Header("Альбомы из треков")
-                                    Gallery(albums,ui)
-                                }
-                            }
                             if(s.type=="playlist" && lib.uid!=null) {
                                 TextButton(enabled=!lib.loading,onClick={
                                     if(!lib.ready) lib.loadLikes()
@@ -545,17 +556,18 @@ fun DetailPage(ui:MusicUi,s:Section,top:Dp,bottom:Dp) {
                                     Text(" Слушать",color=Color.Black)
                                 }
                                 Control(Icons.Rounded.Shuffle,"Перемешать") { ui.play(shown.shuffled(),0,s.name) }
-                                if (s.type=="artist") Control(Icons.Rounded.Sensors,"Волна по исполнителю") { ui.mix("artist:${s.id}",s.name,true) }
                             }
                         }
                     }
-                    songList(ui,shown,s.name,numbers=s.type=="chart")
+                    songList(ui,shown,s.name,numbers=s.type=="chart",limit=if(preview) 5 else shown.size)
                 }
             }
-            if(list!=null && s.type=="artist") item {
-                if(loading || error!=null) LoadingOrRetry(error) { retry++ }
+            if(artist && (list!=null || shown.isNotEmpty())) item {
+                if(preview) TextButton(onClick={ expanded=true },modifier=Modifier.fillMaxWidth()) { Text("Все треки",color=Green) }
+                else if(loading || error!=null) LoadingOrRetry(error) { retry++ }
                 else if(more) TextButton(onClick={ page++ },modifier=Modifier.fillMaxWidth()) { Text("Показать ещё",color=Green) }
             }
+            if (artist && !search) artistGalleries(ui,profile,shown)
         }
     }
 }

@@ -2,15 +2,20 @@ package ru.combogame.yamusicx
 
 import android.os.Bundle
 import ru.combogame.yamusicx.playback.rememberLocalPlayer
-import ru.combogame.yamusicx.data.yandex.PreviewSource
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.viewModels
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.EnterTransition
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.core.tween
 import androidx.compose.runtime.*
 import androidx.navigation.compose.*
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import ru.combogame.yamusicx.playback.AudioBridge
 import ru.combogame.yamusicx.ui.components.Art
 import ru.combogame.yamusicx.ui.screens.*
@@ -24,10 +29,6 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
-        val prefs = getSharedPreferences("demo", MODE_PRIVATE)
-        val preview = PreviewSource(prefs.getBoolean("active", false)) {
-            prefs.edit().putBoolean("active", it).apply()
-        }
         setContent {
             val look = remember { ru.combogame.yamusicx.ui.theme.Appearance(applicationContext) }
             val nav = rememberNavController()
@@ -51,6 +52,15 @@ class MainActivity : ComponentActivity() {
                     return@Oled
                 }
                 val local = rememberLocalPlayer()
+                // Let the first Media3 snapshot restore the queue before showing transport controls.
+                // A failed service connection must never block the library.
+                var connecting by remember { mutableStateOf(signedIn == true && local.controller == null) }
+                LaunchedEffect(Unit) {
+                    if (connecting) {
+                        withTimeoutOrNull(1200) { snapshotFlow { local.controller }.first { it != null } }
+                        connecting = false
+                    }
+                }
                 val tab by model.tab.collectAsState()
                 val ui = remember(local,library.uid) { MusicUi(library,local,look,offline,model::switchTab) {
                     model.select(it ?: model.sample.value)
@@ -70,9 +80,9 @@ class MainActivity : ComponentActivity() {
                         library.message = null
                     }
                 }
-                NavHost(nav, startDestination = "home") {
+                if (!connecting) NavHost(nav, startDestination = "home") {
                     composable("home") {
-                        Home(ui,tab,covers,ready,preview) {
+                        Home(ui,tab,covers,ready) {
                             if (local.playback?.items?.any { it.requestMetadata.mediaUri?.scheme == "ymx" } == true) {
                                 local.playback?.stop()
                             }
@@ -86,6 +96,8 @@ class MainActivity : ComponentActivity() {
                         Player(sample, covers[sample], local.playback, local.info, model::select, ui) { nav.popBackStack() }
                     }
                 }
+                AnimatedVisibility(visible = connecting, enter = EnterTransition.None,
+                    exit = fadeOut(tween(if (look.animations) 270 else 0))) { StartupMark() }
             }
         }
     }

@@ -75,7 +75,10 @@ fun QueueList(track: Playback, modifier: Modifier, ui: MusicUi? = null, dismiss:
                     }
                 }
                 Column(Modifier.weight(1f).padding(horizontal=13.dp)) {
-                    Text(localInfo?.title ?: track.titles[i],maxLines=1,overflow=TextOverflow.Ellipsis,fontSize=15.sp)
+                    Row(verticalAlignment=Alignment.CenterVertically) {
+                        Text(localInfo?.title ?: track.titles[i],Modifier.weight(1f,false),maxLines=1,overflow=TextOverflow.Ellipsis,fontSize=15.sp)
+                        if(song?.explicit==true) { Spacer(Modifier.width(6.dp)); ExplicitBadge() }
+                    }
                     Text(song?.artist ?: localInfo?.artist ?: "На устройстве",color=Color.White.copy(.65f),fontSize=13.sp,maxLines=1,overflow=TextOverflow.Ellipsis)
                 }
                 val duration = if (active && track.recording != null) player.duration else song?.duration ?: localInfo?.durationMs ?: 0L
@@ -134,7 +137,10 @@ fun ItemMenu(track: Playback, id: String, ui: MusicUi? = null, dismiss: ()->Unit
                 if(song!=null) Artwork(song.cover,Modifier.size(46.dp))
                 else TrackCover(if(index==track.index) ui?.local?.info?.art else null,track.titles[index],Modifier.size(46.dp))
                 Column(Modifier.weight(1f).padding(start=12.dp)) {
-                    Text(track.titles[index],maxLines=1,overflow=TextOverflow.Ellipsis,fontWeight=FontWeight.Medium)
+                    Row(verticalAlignment=Alignment.CenterVertically) {
+                        Text(track.titles[index],Modifier.weight(1f,false),maxLines=1,overflow=TextOverflow.Ellipsis,fontWeight=FontWeight.Medium)
+                        if(song?.explicit==true) { Spacer(Modifier.width(6.dp)); ExplicitBadge() }
+                    }
                     Text(song?.artist ?: item.sourceTitle,color=Muted,fontSize=13.sp,maxLines=1)
                 }
                 if(song!=null && ui!=null) {
@@ -172,14 +178,26 @@ fun ItemMenu(track: Playback, id: String, ui: MusicUi? = null, dismiss: ()->Unit
                 }
             }
             val copy=MediaItem.Builder().setMediaId("copy:$id").build()
-            if(song!=null) ManualRecording(song,close)
+            if(ui!=null && index==track.index && track.station!=null && song!=null) {
+                if (!song.batch.isNullOrBlank()) {
+                    Option("Не нравится в Волне",Icons.Outlined.ThumbDown) { ui.dislikeWaveEntry(id) }
+                } else {
+                    Row(Modifier.fillMaxWidth().padding(16.dp),verticalAlignment=Alignment.CenterVertically) {
+                        Icon(Icons.Outlined.ThumbDown,null,tint=Muted)
+                        Column(Modifier.padding(start=16.dp)) {
+                            Text("Не нравится в Волне",color=Muted)
+                            Text("Оценка доступна для новых рекомендаций Волны",color=Muted,fontSize=12.sp)
+                        }
+                    }
+                }
+            }
             Option("Удалить из очереди",Icons.Outlined.Delete) { player.removeMediaItem(it) }
             Option("Воспроизвести далее",Icons.Rounded.SkipNext) { player.addMediaItem(player.currentMediaItemIndex+1,copy) }
             Option("Добавить в конец",Icons.Rounded.Add) { player.addMediaItem(copy) }
             if(index>0) Option("Выше",Icons.Rounded.KeyboardArrowUp) { if(it>0) player.moveMediaItem(it,it-1) }
             if(index<track.count-1) Option("Ниже",Icons.Rounded.KeyboardArrowDown) { if(it+1<player.mediaItemCount) player.moveMediaItem(it,it+1) }
             if(song!=null && ui!=null) {
-                Option("Поиск по исполнителю",Icons.Rounded.Person) { ui.search(song.artist.substringBefore(",")); dismiss() }
+                Option("Исполнитель",Icons.Rounded.Person) { ui.openArtist(song); dismiss() }
             }
             Option("Закрыть очередь",Icons.Rounded.StopCircle) { track.stop() }
         }

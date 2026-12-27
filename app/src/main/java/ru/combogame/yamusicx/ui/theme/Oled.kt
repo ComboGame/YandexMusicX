@@ -18,7 +18,8 @@ fun visibleTabs(value: String): List<Int> = value.split(",").mapNotNull { it.toI
 class Appearance(context: Context) {
     val prefs = context.getSharedPreferences("appearance",Context.MODE_PRIVATE)
     var panelStyle by mutableIntStateOf(prefs.getInt("panelStyle",1))
-    val glass get() = panelStyle!=0
+    val blurPanel get() = panelStyle != 0
+    val glass get() = panelStyle == 2
     var highlight by mutableStateOf(prefs.getBoolean("highlight",true))
     var stopButton by mutableStateOf(prefs.getBoolean("stopButton",false))
     var docked by mutableStateOf(prefs.getBoolean("docked",false))

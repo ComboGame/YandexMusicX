@@ -1,6 +1,9 @@
 package ru.combogame.yamusicx.playback
 
+import android.app.PendingIntent
+import android.content.ComponentName
 import android.content.Context
+import android.content.Intent
 import android.media.AudioDeviceCallback
 import android.media.AudioDeviceInfo
 import android.media.AudioManager
@@ -15,15 +18,19 @@ import androidx.media3.common.*
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.session.*
 import androidx.media3.session.MediaLibraryService.MediaLibrarySession
+import com.google.common.util.concurrent.Futures
+import com.google.common.util.concurrent.ListenableFuture
 import org.json.JSONArray
 import kotlinx.coroutines.*
+import ru.combogame.yamusicx.MainActivity
+import ru.combogame.yamusicx.R
 import ru.combogame.yamusicx.data.yandex.*
 
 fun localItem(uri: Uri, title: String, slot: Int): MediaItem =
     MediaItem.Builder().setMediaId("local-$slot").setUri(uri)
         .setRequestMetadata(MediaItem.RequestMetadata.Builder().setMediaUri(uri).build())
         .setMediaMetadata(MediaMetadata.Builder().setTitle(title).setArtist("На устройстве")
-            .setIsPlayable(true).setIsBrowsable(false).build()).build()
+            .setMediaType(MediaMetadata.MEDIA_TYPE_MUSIC).setIsPlayable(true).setIsBrowsable(false).build()).build()
 
 internal fun privateOutput(type: Int) = when (type) {
     AudioDeviceInfo.TYPE_WIRED_HEADSET, AudioDeviceInfo.TYPE_WIRED_HEADPHONES,
@@ -42,6 +49,7 @@ class PlaybackService : MediaLibraryService() {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private var loadingWave: Job? = null
     private var lastBatch: String? = null
+    private var advanceFrom: String? = null
     private val events=kotlinx.coroutines.channels.Channel<Pair<String,WaveEvent>>(64)
     private val wave=WaveSession { event -> MusicApi.profile?.let { events.trySend(it to event) } }
     private fun syncWave() {
@@ -74,15 +82,17 @@ class PlaybackService : MediaLibraryService() {
                 batch
             } catch (e: CancellationException) { throw e }
             catch (_: Exception) { emptyList() }
+            val skip = advanceFrom == tail && player.currentMediaItem?.mediaId == tail
+            advanceFrom = null
             if (player.mediaItemCount != size || player.currentMediaItem?.station != station ||
                 player.getMediaItemAt(size-1).mediaId != tail) return@launch
             if (more.isNotEmpty()) {
                 val ended = player.playbackState == Player.STATE_ENDED
                 val originals = Originals(this@PlaybackService)
                 player.addMediaItems(more.map { originals.route(remoteItem(it,current.sourceTitle,station)) })
-                if (ended) {
+                if (ended || skip) {
                     player.seekToDefaultPosition(size)
-                    if(force) player.play()
+                    if(force && !skip) player.play()
                 }
             } else {
                 AudioState.waveError = "Волна не загрузилась. Нажмите повтор"
@@ -103,9 +113,14 @@ class PlaybackService : MediaLibraryService() {
     private val handler = android.os.Handler(android.os.Looper.getMainLooper())
     private lateinit var listener: Player.Listener
     private val processors = java.util.WeakHashMap<ExoPlayer,FxProcessor>()
+    private val musicAttributes = AudioAttributes.Builder()
+        .setUsage(C.USAGE_MEDIA).setContentType(C.AUDIO_CONTENT_TYPE_MUSIC).build()
+
     private fun buildPlayer(focus: Boolean, fx: FxProcessor = FxProcessor()) = ExoPlayer.Builder(this,FxRenderers(this,fx))
         .setMediaSourceFactory(AudioState.sources(this))
-        .setAudioAttributes(AudioAttributes.DEFAULT,focus)
+        .setAudioAttributes(musicAttributes,focus)
+        // Match the in-app Previous button even when the track has played for several minutes.
+        .setMaxSeekToPreviousPositionMs(Long.MAX_VALUE)
         .setHandleAudioBecomingNoisy(true).build().also { engine ->
             processors[engine] = fx
             if (focus) Effects.active = fx
@@ -142,7 +157,7 @@ class PlaybackService : MediaLibraryService() {
         val previous=player
         previous.removeListener(listener)
         previous.pause()
-        next.setAudioAttributes(AudioAttributes.DEFAULT,true)
+        next.setAudioAttributes(musicAttributes,true)
         next.setHandleAudioBecomingNoisy(true)
         session.setPlayer(next)
         player=next
@@ -216,7 +231,7 @@ class PlaybackService : MediaLibraryService() {
         if(index==C.INDEX_UNSET || index==player.currentMediaItemIndex) return
         val item=player.getMediaItemAt(index)
         if(item.trackId!=null) player.replaceMediaItem(index,item.buildUpon()
-            .setCustomCacheKey(java.util.UUID.randomUUID().toString()).build())
+            .setCustomCacheKey(item.playbackKey(item.checkArchive)).build())
     }
 
     private val connectivity by lazy { getSystemService(ConnectivityManager::class.java) }
@@ -272,8 +287,22 @@ class PlaybackService : MediaLibraryService() {
 
     override fun onCreate() {
         super.onCreate()
+        // Media3 owns the single MediaStyle notification and its compact transport actions.
+        setMediaNotificationProvider(DefaultMediaNotificationProvider.Builder(this).build().apply {
+            setSmallIcon(R.drawable.ic_music_notification)
+        })
         AudioState.preferences(preferences)
         AudioState.retryWave={ refill(true) }
+        // Extend the current station instead of replacing its history on a manual skip at the tail.
+        AudioState.nextWave={ entry ->
+            if (player.currentMediaItem?.mediaId == entry && player.currentMediaItem?.station != null) {
+                if (player.hasNextMediaItem()) player.seekToNextMediaItem()
+                else {
+                    advanceFrom = entry
+                    refill(true)
+                }
+            }
+        }
         AudioState.react={ id,positive -> wave.reaction(id,positive,elapsedRealtime()) }
         scope.launch(Dispatchers.IO) {
             for((profile,event) in events) {
@@ -282,6 +311,9 @@ class PlaybackService : MediaLibraryService() {
         }
         preferences.registerOnSharedPreferenceChangeListener(options)
         sourcePrefs.registerOnSharedPreferenceChangeListener(sourceChange)
+        if (MusicApi.profile != null && sourcePrefs.getBoolean("enabled",true)) {
+            scope.launch(Dispatchers.IO) { FckCensorData.warmUp(applicationContext) }
+        }
         player = buildPlayer(true)
         connectivity.registerDefaultNetworkCallback(network,handler)
         updateNetwork()
@@ -292,6 +324,7 @@ class PlaybackService : MediaLibraryService() {
         listener = object : Player.Listener {
             override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
                 if (switching) return
+                advanceFrom = null
                 rejected.clear()
                 wave.finish(reason==Player.MEDIA_ITEM_TRANSITION_REASON_AUTO,elapsedRealtime())
                 AudioState.error = null
@@ -310,7 +343,7 @@ class PlaybackService : MediaLibraryService() {
                 handler.post {
                     if (player.playerError !== error || player.currentMediaItem != failed) return@post
                     if (failed.trackId != null) {
-                        val source = failed.recording
+                        val source = AudioState.recording(failed)
                         if (source != null && rejected.add(source.uri)) {
                             reroute(fallback = true)
                             return@post
@@ -357,35 +390,47 @@ class PlaybackService : MediaLibraryService() {
             }
         }
         player.addListener(listener)
+        val openApp = PendingIntent.getActivity(this, 0,
+            Intent.makeMainActivity(ComponentName(this, MainActivity::class.java))
+                .addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP),
+            PendingIntent.FLAG_IMMUTABLE)
         session = MediaLibrarySession.Builder(this, player, object : MediaLibrarySession.Callback {
             override fun onAddMediaItems(session: MediaSession, controller: MediaSession.ControllerInfo,
-                mediaItems: List<MediaItem>): com.google.common.util.concurrent.ListenableFuture<List<MediaItem>> {
+                mediaItems: List<MediaItem>): ListenableFuture<List<MediaItem>> {
                 val resolved = mediaItems.mapNotNull { item ->
                     if (!item.mediaId.startsWith("copy:")) item else {
                         val id = item.mediaId.removePrefix("copy:")
                         (0 until player.mediaItemCount).map { player.getMediaItemAt(it) }
-                            .firstOrNull { it.mediaId == id }?.buildUpon()
-                            ?.setMediaId(java.util.UUID.randomUUID().toString())?.build()
+                            .firstOrNull { it.mediaId == id }?.let { original ->
+                                val copy = original.buildUpon().setMediaId(java.util.UUID.randomUUID().toString())
+                                if (original.trackId != null) copy.setCustomCacheKey(original.playbackKey(original.checkArchive))
+                                copy.build()
+                            }
                     }
                 }
                 val originals = Originals(this@PlaybackService)
-                return com.google.common.util.concurrent.Futures.immediateFuture(resolved.map { originals.route(it) })
+                return Futures.immediateFuture(resolved.map { originals.route(it) })
             }
 
             @androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
-            override fun onConnect(session: MediaSession, controller: MediaSession.ControllerInfo): MediaSession.ConnectionResult {
-                if (controller.packageName == packageName && controller.uid == applicationInfo.uid)
-                    return super.onConnect(session, controller)
-                if (!controller.isTrusted) return MediaSession.ConnectionResult.reject()
+            override fun onConnectAsync(session: MediaSession, controller: MediaSession.ControllerInfo):
+                ListenableFuture<MediaSession.ConnectionResult> {
+                val own = controller.packageName == packageName && controller.uid == applicationInfo.uid
+                if (!own && !controller.isTrusted) return Futures.immediateFuture(MediaSession.ConnectionResult.reject())
+                // System UI mirrors the notification controller's commands in platform PlaybackState.
+                if (own && !session.isMediaNotificationController(controller))
+                    return super.onConnectAsync(session, controller)
                 val commands = Player.Commands.Builder().addAll(
-                    Player.COMMAND_PLAY_PAUSE, Player.COMMAND_SEEK_IN_CURRENT_MEDIA_ITEM,
+                    Player.COMMAND_PLAY_PAUSE, Player.COMMAND_PREPARE, Player.COMMAND_STOP,
+                    Player.COMMAND_SEEK_IN_CURRENT_MEDIA_ITEM,
                     Player.COMMAND_SEEK_TO_NEXT, Player.COMMAND_SEEK_TO_PREVIOUS,
+                    Player.COMMAND_SEEK_TO_NEXT_MEDIA_ITEM, Player.COMMAND_SEEK_TO_PREVIOUS_MEDIA_ITEM,
                     Player.COMMAND_GET_CURRENT_MEDIA_ITEM, Player.COMMAND_GET_METADATA,
-                    Player.COMMAND_GET_TIMELINE).build()
-                return MediaSession.ConnectionResult.AcceptedResultBuilder(session)
-                    .setAvailablePlayerCommands(commands).build()
+                    Player.COMMAND_GET_TIMELINE, Player.COMMAND_GET_AUDIO_ATTRIBUTES).build()
+                return Futures.immediateFuture(MediaSession.ConnectionResult.AcceptedResultBuilder()
+                    .setAvailablePlayerCommands(commands).build())
             }
-        }).build()
+        }).setSessionActivity(openApp).build()
     }
 
     override fun onGetSession(controllerInfo: MediaSession.ControllerInfo) = session

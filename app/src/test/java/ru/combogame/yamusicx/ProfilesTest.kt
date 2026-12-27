@@ -84,6 +84,18 @@ class ProfilesTest {
         wave.finish(true,100)
     }
 
+    @Test fun pausedRecommendationAllowsOneReactionWithoutInventingPlayback() {
+        val calls = mutableListOf<WaveEvent>()
+        val wave = WaveSession(calls::add)
+        wave.playing("id","user:onyourwave","batch","23",false,0)
+        wave.reaction("other",false,5)
+        wave.reaction("id",false,20)
+        wave.reaction("id",false,25)
+        wave.finish(false,30)
+        assertEquals("dislike",calls.single().type)
+        assertEquals(0.0,calls.single().seconds,0.0)
+    }
+
     @Test fun overlappingPagesWithThousandsOfTracks() {
         val tracks=List(5000) { Song("$it","Трек $it","Тест") }
         val page=freshSongs(tracks.takeLast(105)+tracks.last(),tracks.take(4900).map { it.id })

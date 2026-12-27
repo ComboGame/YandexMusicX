@@ -1,5 +1,8 @@
 package ru.combogame.yamusicx.ui.screens
 
+import androidx.core.content.edit
+import androidx.core.net.toUri
+
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -163,9 +166,7 @@ fun AudioOptions(ui: MusicUi, track: Playback, top: Dp, margin: Dp) {
                 Value(if(info?.nominalRate == true) "Заявленный битрейт" else "Битрейт",rate)
                 Value("Частота дискретизации",info?.sampleRate?.let { "$it Гц" } ?: "—")
                 Value("Каналы",info?.channels?.toString() ?: "—")
-                Value("Поток",when {
-                    track.recording?.manual == true -> "Ручная замена"
-                    track.recording != null -> "Оригинал из папки"
+                Value("Поток",track.recording?.sourceName ?: when {
                     track.song == null -> "Файл"
                     info == null -> "—"
                     else -> "Яндекс Музыка"
@@ -336,13 +337,38 @@ fun EqualizerPanel(ui: MusicUi) {
     OutlinedButton(onClick={ save(FxSettings()) },modifier=Modifier.fillMaxWidth()) { Text("Сбросить эквалайзер") }
 }
 
+private fun android.content.SharedPreferences.lyricsPolicy() =
+    LyricsPolicy(getBoolean("lyricsOnline",true),getBoolean("lyricsLrclib",true))
+
+@Composable
+internal fun LyricsSettings() {
+    val prefs=LocalContext.current.getSharedPreferences("appearance",0)
+    var policy by remember { mutableStateOf(prefs.lyricsPolicy()) }
+    Header("Тексты песен")
+    ToggleSetting("Искать тексты в сети",policy.online) {
+        policy=policy.copy(online=it)
+        prefs.edit { putBoolean("lyricsOnline",it) }
+    }
+    if(policy.online) ToggleSetting("Искать в LRCLIB",policy.lrclib) {
+        policy=policy.copy(lrclib=it)
+        prefs.edit { putBoolean("lyricsLrclib",it) }
+    }
+    Text(when {
+        !policy.online -> "Только сохранённые тексты и ваши файлы LRC или TXT."
+        policy.lrclib -> "При открытии текста LRCLIB получит название трека и имя исполнителя из каталога. Запасной источник — Яндекс Музыка."
+        else -> "При открытии текста поиск идёт только в Яндекс Музыке. Сохранённые тексты доступны без сети."
+    },Modifier.padding(horizontal=16.dp,vertical=4.dp),fontSize=13.sp,color=Muted)
+}
+
 @Composable
 fun LyricsView(track: Playback,modifier: Modifier) {
     val recording=track.recording
-    val song=track.song.takeIf { recording==null }
+    val song=if(recording==null) track.song else track.song?.copy(duration=track.controller.duration)
+        ?.takeIf { it.duration>0 && track.controller.currentMediaItem?.mediaId==track.current.mediaId }
     val context=LocalContext.current
-    val audio=recording?.let { android.net.Uri.parse(it.uri) } ?: track.uri?.takeIf { song==null }
-    val key=audio ?: track.uri ?: track.current.mediaId
+    val policy=remember(context) { context.getSharedPreferences("appearance",0).lyricsPolicy() }
+    val audio=recording?.uri?.toUri() ?: track.uri?.takeIf { song==null }
+    val key=Triple(track.current.mediaId,audio,song?.duration)
     val scope=rememberCoroutineScope()
     var pending by rememberSaveable { mutableStateOf<android.net.Uri?>(null) }
     var revision by remember { mutableIntStateOf(0) }
@@ -369,27 +395,39 @@ fun LyricsView(track: Playback,modifier: Modifier) {
         pending=null
         if(target!=null && document!=null) updateText(target,document)
     }
-    var external by remember(key) { mutableStateOf(false) }
+    var selected by remember(key) { mutableStateOf<LyricsSource?>(null) }
+    var refresh by remember(key,selected) { mutableIntStateOf(0) }
+    var sheet by remember(key) { mutableStateOf<LyricSheet?>(null) }
     var lines by remember(key) { mutableStateOf<List<Line>?>(null) }
     var error by remember(key) { mutableStateOf<String?>(null) }
-    var confirm by remember(key) { mutableStateOf(false) }
     var active by remember(key) { mutableIntStateOf(-1) }
     var follow by remember(key) { mutableStateOf(true) }
     var sources by remember(key) { mutableStateOf(false) }
-    val state=remember(key,external,revision) { LazyListState() }
-    LaunchedEffect(key,external,revision) {
+    val state=remember(key,selected,revision) { LazyListState() }
+    LaunchedEffect(key,policy,selected,revision,refresh) {
         error=null
         lines=null
+        sheet=null
         active=-1
         try {
-            lines=fetch {
-                val text=when {
-                    song!=null -> if(external) LyricsLibrary.find(song) else MusicApi.lyrics(song.id)
-                    audio!=null -> lyricsFile(context,audio).takeIf { it.isFile }?.readText()
-                    else -> null
-                }
-                text?.let(::parseLyrics).orEmpty()
+            val local=audio?.let { uri ->
+                fetch { lyricsFile(context,uri).takeIf { it.isFile }?.inputStream()?.use(::readLyrics)?.let(::parseLyrics) }
             }
+            if(local!=null) lines=local
+            else if(song!=null) {
+                // A replacement may differ from the catalog version. Match its actual length,
+                // and never send local tags, names or paths to either service.
+                val order=when {
+                    recording!=null -> listOf(LyricsSource.LRCLIB)
+                    selected!=null -> listOfNotNull(selected)
+                    else -> LyricsSource.entries
+                }
+                LyricsRepository(context.cacheDir,MusicApi.profile).load(song,policy,order,refresh>0).collect {
+                    sheet=it
+                    lines=it.lines
+                }
+            }
+            if(lines==null) lines=emptyList()
         } catch(e:CancellationException) { throw e }
         catch(e:Exception) { error=e.hint(); lines=emptyList() }
     }
@@ -413,8 +451,12 @@ fun LyricsView(track: Playback,modifier: Modifier) {
         when {
             rows==null -> Box(Modifier.weight(1f)) { LoadingOrRetry(null) {} }
             rows.isEmpty() -> Box(Modifier.weight(1f).fillMaxWidth(),contentAlignment=Alignment.Center) {
-                Message(error ?: if(audio!=null) "Добавьте текст к этому треку" else "Текст не найден",
-                    if(song!=null || error!=null) "Повторить" else null) { revision++ }
+                val retry=error!=null || (song!=null && policy.online && (recording==null || policy.lrclib))
+                Message(error ?: when {
+                    audio!=null -> "Добавьте текст к этому треку"
+                    !policy.online -> "Сохранённого текста нет. Поиск в сети выключен."
+                    else -> "Текст не найден"
+                },if(retry) "Повторить" else null) { revision++ }
             }
             else -> LazyColumn(Modifier.weight(1f),state=state,contentPadding=PaddingValues(vertical=8.dp)) {
                 itemsIndexed(rows) { index,line ->
@@ -428,7 +470,7 @@ fun LyricsView(track: Playback,modifier: Modifier) {
                 }
             }
         }
-        if(audio!=null) Row(Modifier.fillMaxWidth(),verticalAlignment=Alignment.CenterVertically) {
+        if(audio!=null && sheet==null) Row(Modifier.fillMaxWidth(),verticalAlignment=Alignment.CenterVertically) {
             TextButton(modifier=Modifier.weight(1f),enabled=!busy,onClick={
                 pending=audio
                 picker.launch(arrayOf("*/*"))
@@ -443,25 +485,33 @@ fun LyricsView(track: Playback,modifier: Modifier) {
                 Icon(Icons.Rounded.DeleteOutline,"Убрать текст",tint=Color.White)
             }
         }
-        if(song!=null) Row(Modifier.fillMaxWidth(),verticalAlignment=Alignment.CenterVertically) {
+        if(song!=null && (audio==null || sheet!=null)) Row(Modifier.fillMaxWidth(),verticalAlignment=Alignment.CenterVertically) {
+            val label=sheet?.source?.label ?: selected?.label ?: "Авто"
             Box(Modifier.weight(1f)) {
-                TextButton(onClick={ sources=true }) {
-                    Text(if(external) "Источник · LRCLIB" else "Источник · Яндекс",color=Color.White,maxLines=1,overflow=TextOverflow.Ellipsis,modifier=Modifier.weight(1f,false))
-                    Icon(Icons.Rounded.KeyboardArrowDown,null,tint=Color.White)
+                TextButton(onClick={ sources=true },enabled=policy.online && (recording==null || policy.lrclib)) {
+                    Text(if(sheet?.cached==true) "Кэш · $label" else "Источник · $label",color=Color.White,maxLines=1,
+                        overflow=TextOverflow.Ellipsis,modifier=Modifier.weight(1f,false))
+                    if(policy.online && (recording==null || policy.lrclib))
+                        Icon(Icons.Rounded.KeyboardArrowDown,null,tint=Color.White)
                 }
                 DropdownMenu(expanded=sources,onDismissRequest={ sources=false }) {
-                    DropdownMenuItem(text={ Text("Яндекс Музыка") },onClick={ sources=false; external=false })
-                    DropdownMenuItem(text={ Text("Искать текст в LRCLIB") },onClick={ sources=false; if(!external) confirm=true })
+                    if(recording==null) {
+                        DropdownMenuItem(text={ Text("Автоматически") },onClick={ sources=false; selected=null })
+                        LyricsSource.entries.filter(policy::allows).forEach { source ->
+                            DropdownMenuItem(text={ Text(source.label) },onClick={ sources=false; selected=source })
+                        }
+                    }
+                    DropdownMenuItem(text={ Text("Обновить текст") },onClick={ sources=false; refresh++ })
                 }
             }
+            if(audio!=null) IconButton(enabled=!busy,onClick={
+                pending=audio
+                picker.launch(arrayOf("*/*"))
+            }) { Icon(Icons.Rounded.FolderOpen,"Открыть LRC или TXT",tint=Color.White) }
             if(timed) FollowButton(follow) { follow=!follow }
             Control(Icons.Outlined.Share,"Поделиться треком") { shareSong(context,song) }
         }
     }
-    if(confirm) AlertDialog(onDismissRequest={ confirm=false },title={ Text("Искать в LRCLIB?") },
-        text={ Text("В LRCLIB отправятся название трека и имя исполнителя.") },
-        confirmButton={ TextButton(onClick={ confirm=false; external=true }) { Text("Найти") } },
-        dismissButton={ TextButton(onClick={ confirm=false }) { Text("Отмена") } })
 }
 
 @Composable

@@ -20,7 +20,6 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.*
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.*
-import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.boundsInRoot
@@ -38,16 +37,15 @@ import ru.combogame.yamusicx.ui.theme.*
 import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.platform.LocalDensity
-import androidx.compose.foundation.gestures.detectHorizontalDragGestures
-import androidx.compose.ui.input.pointer.pointerInput
 import dev.chrisbanes.haze.*
 import kotlin.math.*
 
 @Composable
-fun Home(ui: MusicUi, tab: Int, covers: Map<Sample, Art>, ready: Boolean?, preview: PreviewSource, signIn: () -> Unit) {
+fun Home(ui: MusicUi, tab: Int, covers: Map<Sample, Art>, ready: Boolean?, signIn: () -> Unit) {
     val haze = rememberHazeState()
     val pages = rememberSaveableStateHolder()
     val lib = ui.library
+    val waveArtwork = rememberWaveArtwork(ui)
     val detail = ui.detail
     val settings = ui.settings
     val first = rememberLazyListState()
@@ -55,21 +53,20 @@ fun Home(ui: MusicUi, tab: Int, covers: Map<Sample, Art>, ready: Boolean?, previ
     val scrollScope = rememberCoroutineScope()
     var guestMood by rememberSaveable { mutableStateOf(PERSONAL) }
     var launch by remember { mutableStateOf<Offset?>(null) }
-    fun openWave(at:Offset,key:String?=null) {
-        launch=if(ui.look.animations && android.animation.ValueAnimator.areAnimatorsEnabled()) at else null
-        guestMood=key ?: PERSONAL
+    fun openWave(at: Offset) {
+        launch = if(ui.look.animations && android.animation.ValueAnimator.areAnimatorsEnabled()) at else null
+        guestMood = PERSONAL
         ui.tab(2)
-        if(lib.uid!=null) {
-            if(key==null) ui.waveAction()
-            else ui.playStation(key)
-        }
+        val current = ui.local.playback
+        if (lib.uid != null && (current?.station != lib.mix || !current.playing || current.failed ||
+                lib.failedWave != null || AudioState.waveError != null)) ui.waveAction()
     }
     LaunchedEffect(tab) { if(tab!=2) launch=null }
     var overview by rememberSaveable { mutableStateOf(false) }
     SideEffect { ui.signIn = signIn }
     BackHandler(tab != ui.look.start || detail != null || settings.isNotEmpty() || (tab==0 && overview)) {
         when {
-            detail != null -> ui.detail = null
+            detail != null -> ui.backDetail()
             settings.isNotEmpty() -> ui.settings = if (settings == "Настройки") "" else "Настройки"
             tab != ui.look.start -> ui.tab(ui.look.start)
             else -> overview = false
@@ -78,12 +75,15 @@ fun Home(ui: MusicUi, tab: Int, covers: Map<Sample, Art>, ready: Boolean?, previ
     BoxWithConstraints(Modifier.fillMaxSize().background(Color.Black)) {
         val margin = maxWidth*.0444f
         val top = maxOf(maxHeight*.0621f, WindowInsets.statusBars.asPaddingValues().calculateTopPadding()+4.dp)
-        val bottom = maxOf(18.dp,WindowInsets.tappableElement.asPaddingValues().calculateBottomPadding(),
+        val bottom = maxOf(if (tab==2 && detail==null) 12.dp else 18.dp,
+            WindowInsets.tappableElement.asPaddingValues().calculateBottomPadding(),
             WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()-8.dp)
         val unit=(maxWidth/405.dp).coerceIn(.87f,1f)
-        val compact = settings.isNotEmpty()
+        val waveKey = lib.starting ?: lib.failedWave?.first ?: lib.mix
+        val waveControls = tab == 2 && detail == null && lib.uid != null && ui.local.playback?.station == waveKey
+        val compact = settings.isNotEmpty() || waveControls
         val footer = bottom+if (ui.local.playback == null || compact) 82.dp else 150.dp
-        Box(Modifier.fillMaxSize().hazeSource(haze)) {
+        Box(Modifier.fillMaxSize().then(if (ui.look.blurPanel) Modifier.hazeSource(haze) else Modifier)) {
             if(detail==null && (tab==0 || tab==2)) {
                 AnimatedContent(tab,modifier=Modifier.fillMaxSize(),transitionSpec={
                     if(targetState==2 && launch!=null)
@@ -91,7 +91,7 @@ fun Home(ui: MusicUi, tab: Int, covers: Map<Sample, Art>, ready: Boolean?, previ
                     else EnterTransition.None togetherWith ExitTransition.None
                 },label="Вход в волну") { page ->
                     pages.SaveableStateProvider("tab-$page") {
-                        if(page==2) WavePage(ui,top,footer,launch,guestMood) { guestMood=it } else {
+                        if(page==2) WavePage(ui,top,footer,this@BoxWithConstraints.maxHeight,launch,guestMood,waveArtwork) { guestMood=it } else {
                             LazyColumn(Modifier.fillMaxSize(),state = if(overview) second else first,
                                 contentPadding = PaddingValues(top = top+54.dp*unit,bottom = footer)) {
                                 if (overview) browseFeed(ui) else feed(ui,unit,::openWave)
@@ -104,7 +104,7 @@ fun Home(ui: MusicUi, tab: Int, covers: Map<Sample, Art>, ready: Boolean?, previ
                     detail != null -> DetailPage(ui,detail,top,footer)
                     tab == 1 -> SearchPage(ui,top,footer)
                     tab == 3 -> CollectionPage(ui,covers,ready,top,footer)
-                    tab == 4 -> Profile(preview,ui,top,footer,signIn)
+                    tab == 4 -> Profile(ui,top,footer,signIn)
                 }
             }
         }
@@ -122,37 +122,27 @@ fun Home(ui: MusicUi, tab: Int, covers: Map<Sample, Art>, ready: Boolean?, previ
                 }
             }
         }
-        val panel = if (ui.look.docked) RectangleShape else RoundedCornerShape(25.dp)
         if (WindowInsets.ime.getBottom(LocalDensity.current)==0) {
-            Column(Modifier.align(Alignment.BottomCenter).padding(horizontal = if(ui.look.docked) 0.dp else margin)
-                .padding(bottom = if(ui.look.docked) 0.dp else bottom).clip(panel)
-                .then(if (ui.look.glass) Modifier.hazeEffect(haze) {
-                    backgroundColor = Color.Black
-                    blurRadius = 25.dp
-                } else Modifier)
-                .background(when(ui.look.panelStyle) { 0 -> Color(0xFF09090A); 2 -> Color(0x8709090A); else -> Color(0xB309090A) })
-                .border(1.dp,Color.White.copy(if(ui.look.panelStyle==2) .26f else .085f),panel)
-                .padding(bottom = if(ui.look.docked) bottom else 0.dp)) {
-                val track = ui.local.playback
-                if (track != null && !compact) MiniPlayer(ui,track,unit)
-                Row(Modifier.fillMaxWidth().padding(horizontal=7.dp,vertical=8.dp*unit),Arrangement.spacedBy(4.dp),Alignment.CenterVertically) {
-                    @Composable fun Tab(icon: ImageVector, name: String, index: Int) {
-                        val selected = index == tab
-                        val bg by animateColorAsState(if(selected && ui.look.highlight) Green.copy(.18f) else Color.Transparent)
-                        Box(Modifier.weight(1f).height(maxOf(48.dp,51.dp*unit)).clip(RoundedCornerShape(16.dp)).background(bg)
-                            .selectable(selected=selected, role=Role.Tab) {
-                                if(index==0 && tab==0 && detail==null) {
-                                    if(overview) overview=false else scrollScope.launch { first.animateScrollToItem(0) }
-                                }
-                                ui.tab(index)
-                            },contentAlignment = Alignment.Center) {
-                            Icon(icon,name,tint = if(selected) Green else Muted,modifier = Modifier.size(26.dp))
-                        }
+            if (tab==2 && detail==null && !ui.look.docked) {
+                // Keep the fade outside hazeSource so the glass samples the original card colours.
+                Box(Modifier.align(Alignment.BottomCenter).fillMaxWidth().height(footer-16.dp)
+                    .background(Brush.verticalGradient(0f to Color.Transparent,.8f to Color.Black)))
+            }
+            Box(Modifier.align(Alignment.BottomCenter).padding(horizontal = if(ui.look.docked) 0.dp else margin)
+                .padding(bottom = if(ui.look.docked) 0.dp else bottom)) {
+                // Only clip the backdrop. The held tab can stretch beyond the panel.
+                Box(Modifier.matchParentSize().navigationSurface(haze, ui.look))
+                Column(Modifier.padding(bottom = if(ui.look.docked) bottom else 0.dp)) {
+                    val track = ui.local.playback
+                    if (track != null && !compact) {
+                        Column(Modifier.clip(ui.look.panelShape)) { MiniPlayer(ui,track,unit) }
                     }
-                    val icons = listOf(Icons.Outlined.Home, Icons.Rounded.Search, Icons.Rounded.Sensors,
-                        Icons.Outlined.MusicNote, Icons.Outlined.AccountCircle)
-                    ui.look.tabs.forEach { index -> Tab(icons[index],tabLabels[index],index) }
-
+                    NavigationTabs(ui.look, tab, unit) { index ->
+                        if(index==0 && tab==0 && detail==null) {
+                            if(overview) overview=false else scrollScope.launch { first.animateScrollToItem(0) }
+                        }
+                        ui.tab(index)
+                    }
                 }
             }
         }
@@ -160,32 +150,43 @@ fun Home(ui: MusicUi, tab: Int, covers: Map<Sample, Art>, ready: Boolean?, previ
     TransferDialog(lib)
     if (lib.mixesOpen) MixSheet(ui)
     ui.selected?.let { SongMenu(ui,it) { ui.selected = null } }
+    ArtistPicker(ui)
 }
 
 @Composable
 private fun MiniPlayer(ui: MusicUi, track: Playback, unit: Float) {
+    val motion = rememberCoverMotion(track,ui.look.animations)
     val info = ui.local.info
     val title = track.song?.title ?: info?.title ?: track.title
     var progress by remember(track.current.mediaId) { mutableFloatStateOf(0f) }
     LaunchedEffect(track.current.mediaId,track.playing,track.recording) {
         while (true) {
-            val duration = track.controller.duration.takeIf { it>0 } ?: track.song?.duration ?: 1L
-            progress = (track.controller.currentPosition.toFloat()/duration.coerceAtLeast(1)).coerceIn(0f,1f)
+            progress = track.fractionPlayed()
             if (!track.playing) break
             delay(600)
         }
     }
     Box(Modifier.fillMaxWidth().height(75.dp*unit).swipeUp { ui.open(null) }
-        .swipeTrack(track).combinedClickable(onClick = { ui.open(null) },onLongClick = { ui.selected = track.song })) {
+        .swipeTrack(track,motion).combinedClickable(onClick = { ui.open(null) },onLongClick = { ui.selected = track.song })) {
         Box(Modifier.align(Alignment.BottomStart).height(1.dp).fillMaxWidth(progress).background(Green.copy(.65f)))
-        Row(Modifier.align(Alignment.Center).fillMaxWidth().padding(start=12.dp,end=14.dp),
+        Row(Modifier.align(Alignment.Center).fillMaxWidth().graphicsLayer {
+            translationX = motion.offset * size.width * .28f
+            alpha = 1f - abs(motion.offset).coerceAtMost(1f) * .75f
+        }.padding(start=12.dp,end=14.dp),
             verticalAlignment = Alignment.CenterVertically) {
-            if (info?.art != null || track.song == null) TrackCover(info?.art,title,Modifier.size(41.dp).clip(RoundedCornerShape(10.dp)))
-            else Artwork(track.song?.cover,Modifier.size(41.dp))
+            if (track.song == null) TrackCover(info?.art,title,Modifier.size(41.dp).clip(RoundedCornerShape(10.dp)))
+            else Artwork(track.song?.cover,Modifier.size(41.dp),animated=ui.look.animations)
             Column(Modifier.weight(1f).padding(start = 11.dp)) {
-                Text(title,fontSize = 16.sp,maxLines = 1,overflow = TextOverflow.Ellipsis)
+                Row(verticalAlignment=Alignment.CenterVertically) {
+                    Text(title,Modifier.weight(1f,false),fontSize = 16.sp,maxLines = 1,overflow = TextOverflow.Ellipsis)
+                    if(track.song?.explicit==true) { Spacer(Modifier.width(6.dp)); ExplicitBadge() }
+                }
                 Text(track.message ?: track.song?.artist ?: info?.artist ?: "На устройстве",fontSize = 13.sp,
-                    color = if(track.failed) MaterialTheme.colorScheme.error else Muted,maxLines = 1,overflow = TextOverflow.Ellipsis)
+                    color = when {
+                        track.failed -> MaterialTheme.colorScheme.error
+                        ui.look.blurPanel -> GlassSecondary
+                        else -> Muted
+                    },maxLines = 1,overflow = TextOverflow.Ellipsis)
             }
             track.recording?.let { RecordingBadge(it,compact=true) }
             if (ui.look.stopButton) {
@@ -199,81 +200,66 @@ private fun MiniPlayer(ui: MusicUi, track: Playback, unit: Float) {
     HorizontalDivider(color=Color.White.copy(.08f))
 }
 
-internal fun Modifier.swipeTrack(track: Playback) = pointerInput(track.current.mediaId) {
-    var distance = 0f
-    detectHorizontalDragGestures(onDragStart = { distance = 0f },onDragEnd = {
-        if (abs(distance)>65.dp.toPx()) track.move(distance<0)
-    }) { change, dx -> change.consume(); distance+=dx }
-}
-
 @Composable
-private fun WaveBanner(ui: MusicUi, unit:Float, openWave:(Offset,String?)->Unit) {
+private fun WaveBanner(ui: MusicUi, unit: Float, openWave: (Offset) -> Unit) {
     val lib = ui.library
-    val active = ui.local.playback?.let { it.station == lib.mix && it.playing } == true
-    val button=remember { mutableStateOf(Offset.Zero) }
-    Box(Modifier.fillMaxWidth().heightIn(min = 226.dp*unit),contentAlignment = Alignment.Center) {
-        WaveSilk(lib.starting ?: lib.mix,ui.look.animations,Modifier.matchParentSize(),banner=true)
-        Column(horizontalAlignment = Alignment.CenterHorizontally) {
-            val failed=lib.failedWave
-            val station = failed?.second ?: stations[lib.mix] ?: lib.mixName
-            Text(station,Modifier.padding(horizontal=16.dp),fontSize = 30.sp,fontWeight = FontWeight.SemiBold,maxLines = 1,overflow=TextOverflow.Ellipsis)
-            Text("Музыкальные рекомендации для вас",
-                fontSize=15.sp,color=Color.White.copy(.8f),textAlign=androidx.compose.ui.text.style.TextAlign.Center,
-                modifier=Modifier.padding(horizontal=22.dp))
-            ui.local.playback?.takeIf { it.station == lib.mix && failed == null }?.let { track ->
-                track.recording?.let {
-                    Text(track.title,Modifier.padding(horizontal=22.dp).padding(top=8.dp),fontSize=14.sp,
-                        maxLines=1,overflow=TextOverflow.Ellipsis)
-                    RecordingBadge(it)
-                }
+    val wave = ui.local.playback?.takeIf { lib.uid != null && it.station != null }
+    val busy = lib.waveBusy
+    val playing = wave?.playing == true
+    val song = wave?.song
+    val label = when {
+        busy -> "Подбираем треки"
+        playing -> "Пауза"
+        wave?.failed == true || lib.failedWave != null -> "Повторить"
+        wave != null -> "Продолжить"
+        else -> "Слушать"
+    }
+    val key = lib.starting ?: wave?.station ?: lib.mix
+    val palette = waveColors(key, song?.id, if (song != null) ui.local.info?.art else null)
+    var button by remember { mutableStateOf(Offset.Zero) }
+    Box(Modifier.fillMaxWidth().heightIn(min = 226.dp*unit), contentAlignment = Alignment.Center) {
+        WaveSilk(key, ui.look.animations, Modifier.matchParentSize(), banner=true, songId=song?.id,
+            playing=playing && !wave.buffering && !busy, colors=palette)
+        Column(horizontalAlignment = Alignment.CenterHorizontally, modifier = Modifier.padding(16.dp)) {
+            Column(Modifier.clickable(role=Role.Button, onClickLabel="Открыть Волну") {
+                ui.tab(2)
+            }, horizontalAlignment=Alignment.CenterHorizontally) {
+                Text("Моя волна", fontSize = 31.sp, fontWeight = FontWeight.Bold)
+                Text(when {
+                    busy -> "Подбираем музыку для вас"
+                    wave?.failed == true -> "Не удалось воспроизвести трек"
+                    playing && wave.buffering -> "Загружаем трек…"
+                    song != null -> "${song.artist} · ${song.title}"
+                    else -> "Музыкальные рекомендации для вас"
+                }, fontSize = 15.sp, color = Color.White.copy(.86f), maxLines=1, overflow=TextOverflow.Ellipsis,
+                    textAlign = androidx.compose.ui.text.style.TextAlign.Center)
             }
             Spacer(Modifier.height(18.dp))
-            Row(horizontalArrangement = Arrangement.spacedBy(10.dp),verticalAlignment = Alignment.CenterVertically) {
-                Row(Modifier.clip(RoundedCornerShape(13.dp)).background(Color.White)
-                    .onGloballyPositioned { button.value=it.boundsInRoot().center }
-                    .clickable(enabled = !lib.waveBusy,role=Role.Button) {
-                        if(active && failed==null) ui.waveAction() else openWave(button.value,null)
-                    }.padding(horizontal=14.dp).heightIn(min=44.dp),
-                    verticalAlignment=Alignment.CenterVertically) {
-                    if (lib.waveBusy) CircularProgressIndicator(Modifier.size(22.dp),color=Color.Black,strokeWidth=2.dp)
-                    else Icon(if (active) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,null,Modifier.size(26.dp),tint=Color.Black)
-                    Text(if(failed!=null || AudioState.waveError!=null && ui.local.playback?.station==lib.mix) "Повторить"
-                        else if (active) "Пауза" else "Слушать",color=Color.Black,fontSize=14.sp,fontWeight=FontWeight.SemiBold)
+            Row(Modifier.clip(CircleShape).background(Color.White)
+                .onGloballyPositioned { button = it.boundsInRoot().center }
+                .clickable(enabled=!busy, role=Role.Button) {
+                    // Control the active queue in place. A new recommendation starts in the full Wave.
+                    if (wave != null && (playing || lib.failedWave == null)) wave.toggle()
+                    else openWave(button)
                 }
-                Box(Modifier.size(42.dp).clip(RoundedCornerShape(13.dp)).background(Color.White.copy(.18f))
-                    .clickable { lib.mixesOpen = true },contentAlignment=Alignment.Center) {
-                    Icon(Icons.Rounded.Tune,"Настроить волну")
-                }
+                .then(if (ui.look.animations) Modifier.animateContentSize(tween(190)) else Modifier)
+                .padding(start=15.dp,end=21.dp).heightIn(min=48.dp),
+                horizontalArrangement=Arrangement.spacedBy(4.dp),
+                verticalAlignment=Alignment.CenterVertically) {
+                if (busy) CircularProgressIndicator(Modifier.size(21.dp),color=Color.Black,strokeWidth=2.dp)
+                else Icon(if (playing) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,null,Modifier.size(26.dp),tint=Color.Black)
+                Text(label,color=Color.Black,fontSize=15.sp,fontWeight=FontWeight.Bold)
             }
         }
     }
 }
 
-private fun LazyListScope.feed(ui: MusicUi, unit:Float, openWave:(Offset,String?)->Unit) {
+private fun LazyListScope.feed(ui: MusicUi, unit: Float, openWave: (Offset) -> Unit) {
     val lib = ui.library
-    item { WaveBanner(ui,unit,openWave) }
-    item {
-        LazyRow(horizontalArrangement=Arrangement.spacedBy(9.dp),contentPadding=PaddingValues(horizontal=16.dp)) {
-            items(stations.entries.drop(1).take(8)) { (key,title) ->
-                val center=remember { mutableStateOf(Offset.Zero) }
-                Row(Modifier.clip(CircleShape).background(if(lib.mix==key) Green.copy(.18f) else Panel)
-                    .onGloballyPositioned { center.value=it.boundsInRoot().center }
-                    .clickable { openWave(center.value,key) }.padding(start=6.dp,end=15.dp).heightIn(min=44.dp),
-                    verticalAlignment=Alignment.CenterVertically) {
-                    val (icon,color) = when(key) {
-                        "mood:energetic" -> Icons.Rounded.Bolt to Color(0xFFFFAF4E)
-                        "mood:calm" -> Icons.Rounded.Spa to Color(0xFFBA89FE)
-                        "mood:sad" -> Icons.Rounded.WaterDrop to Color(0xFF759FFF)
-                        "mood:happy" -> Icons.Rounded.WbSunny to Color(0xFFFFD75A)
-                        else -> Icons.Rounded.GraphicEq to Green
-                    }
-                    Icon(icon,null,tint=color,modifier=Modifier.size(30.dp))
-                    Text("  $title",fontSize=14.sp)
-                }
-            }
-        }
-    }
-    item {
+    val chartPending = lib.uid != null && lib.chart.isEmpty() && lib.chartError == null
+    val likesPending = lib.loading && !lib.ready
+    item("banner") { WaveBanner(ui,unit,openWave) }
+    item("shortcuts") {
         Row(Modifier.fillMaxWidth().padding(start=18.dp*unit,end=18.dp*unit,top=30.dp*unit,bottom=6.dp),Arrangement.spacedBy(17.dp*unit)) {
             listOf("Чарт","Мои треки","Недавнее","Плейлисты").forEachIndexed { i,title ->
                 val art = when(i) {0->lib.chart.firstOrNull()?.cover; 1->lib.likes.firstOrNull()?.cover
@@ -287,14 +273,23 @@ private fun LazyListScope.feed(ui: MusicUi, unit:Float, openWave:(Offset,String?
                     }
                 },horizontalAlignment=Alignment.CenterHorizontally) {
                     val mod = Modifier.fillMaxWidth().aspectRatio(1f).clip(RoundedCornerShape(16.dp))
-                    if (art != null) Artwork(art,mod,radius=16.dp)
+                    val pending = when(i) {
+                        0 -> chartPending
+                        1 -> likesPending
+                        3 -> lib.loadingLists
+                        else -> false
+                    }
+                    if (art != null) Artwork(art,mod,radius=16.dp,animated=ui.look.animations)
+                    else if (pending) Box(mod.background(Panel))
                     else Tile(i,mod) {
                         Icon(listOf(Icons.Rounded.BarChart,Icons.Rounded.Favorite,Icons.Rounded.History,Icons.Rounded.LibraryMusic)[i],null,Modifier.size(32.dp))
                     }
                     Spacer(Modifier.height(7.dp))
                     Text(title,fontSize=if(unit<.93f) 11.sp else 12.sp,lineHeight=16.sp,
                         maxLines=2,overflow=TextOverflow.Ellipsis,textAlign=androidx.compose.ui.text.style.TextAlign.Center)
-                    if(i==1 && lib.likedIds.isNotEmpty()) Text("${lib.likedIds.size} всего",color=Muted,fontSize=11.sp)
+                    if (i==1 && (likesPending || lib.likedIds.isNotEmpty())) {
+                        Text(if (likesPending) " " else "${lib.likedIds.size} всего",color=Muted,fontSize=11.sp)
+                    }
                 }
             }
         }
@@ -302,22 +297,38 @@ private fun LazyListScope.feed(ui: MusicUi, unit:Float, openWave:(Offset,String?
     if(lib.uid == null) {
         item { Message("Слушайте свою волну и музыку из коллекции","Войти с Яндекс ID",ui.signIn) }
     } else {
-        if (lib.releases.isNotEmpty()) {
-            item { Header("Новые релизы") { ui.detail=Section("releases","","Новые релизы","Яндекс Музыка",null) } }
-            item { Gallery(lib.releases,ui) }
-        } else if(lib.chart.any { it.album!=null }) {
-            item { Header("Альбомы из чарта") { ui.detail=Section("chart","","Чарт Яндекс Музыки","Популярное",null) } }
-            item { Gallery(lib.chart.filter { it.album!=null }.distinctBy { it.album }.take(18)
-                .map { Section("album",it.album!!,it.albumName ?: it.title,it.artist,it.cover) },ui) }
+        // Keep the first shelves in their final slots regardless of network response order.
+        // Chart albums are a fallback only after the releases request has finished.
+        val pending = lib.loadingReleases || (lib.releases.isEmpty() && chartPending)
+        item("featured") {
+            Shelf(pending,ui.look.animations) {
+                if (lib.releases.isNotEmpty()) {
+                    Header("Новые релизы") { ui.detail=Section("releases","","Новые релизы","Яндекс Музыка",null) }
+                    Gallery(lib.releases,ui)
+                } else if(lib.chart.any { it.album!=null }) {
+                    Header("Альбомы из чарта") { ui.detail=Section("chart","","Чарт Яндекс Музыки","Популярное",null) }
+                    Gallery(lib.chart.filter { it.album!=null }.distinctBy { it.album }.take(18)
+                        .map { Section("album",it.album!!,it.albumName ?: it.title,it.artist,it.cover) },ui)
+                }
+            }
         }
-        genreShelf(ui)
-        if(lib.likes.isNotEmpty()) {
-            item { Header("Мои треки") { ui.tab(3) } }
-            songList(ui,lib.likes,"Мои треки",limit=5)
+        item("likes") {
+            Shelf(likesPending,ui.look.animations,tracks=true) {
+                if(lib.likes.isNotEmpty()) {
+                    Header("Мои треки") { ui.tab(3) }
+                    lib.likes.take(5).forEachIndexed { index, song ->
+                        SongRow(ui,song) { ui.play(lib.likes,index,"Мои треки") }
+                    }
+                }
+            }
         }
-        if(lib.playlists.isNotEmpty()) {
-            item { Header("Плейлисты") { ui.tab(3) } }
-            item { Gallery(lib.playlists,ui) }
+        item("playlists") {
+            Shelf(lib.loadingLists && lib.playlists.isEmpty(),ui.look.animations) {
+                if(lib.playlists.isNotEmpty()) {
+                    Header("Плейлисты") { ui.detail=Section("lists","","Плейлисты","Библиотека",null) }
+                    Gallery(lib.playlists,ui)
+                }
+            }
         }
         if(lib.chart.isNotEmpty()) item { Header("В тренде") { ui.detail=Section("chart","","Чарт Яндекс Музыки","Популярное",null) } }
         if(lib.chart.isNotEmpty()) item {
@@ -335,11 +346,36 @@ private fun LazyListScope.feed(ui: MusicUi, unit:Float, openWave:(Offset,String?
                 }
             }
         }
-        item { Header("Настроения и занятия") }
-        item { StationGrid(lib.mix,Green) { key,name ->
-            ui.playStation(key,name)
-            ui.tab(2)
-        } }
+    }
+}
+
+@Composable
+private fun Shelf(loading: Boolean, animated: Boolean, tracks: Boolean = false, content: @Composable () -> Unit) {
+    AnimatedContent(loading, transitionSpec = {
+        val duration = if (animated) 220 else 0
+        (fadeIn(tween(duration)) togetherWith fadeOut(tween(duration / 2)))
+            .using(SizeTransform(clip=false) { _,_ -> tween(duration) })
+    }, label="Загрузка раздела") { pending ->
+        Column(Modifier.fillMaxWidth()) {
+            if (!pending) content()
+            else {
+                Box(Modifier.padding(start=16.dp,top=17.dp,bottom=17.dp).size(124.dp,16.dp)
+                    .background(Panel,CircleShape))
+                if (tracks) repeat(5) {
+                    Row(Modifier.height(61.dp).padding(start=16.dp),verticalAlignment=Alignment.CenterVertically) {
+                        Box(Modifier.size(47.dp).background(Panel,RoundedCornerShape(10.dp)))
+                        Box(Modifier.padding(start=13.dp).size(130.dp,14.dp).background(Panel,CircleShape))
+                    }
+                } else Row(Modifier.fillMaxWidth().padding(start=16.dp), horizontalArrangement=Arrangement.spacedBy(9.dp)) {
+                    repeat(4) {
+                        Column(Modifier.requiredWidth(132.dp)) {
+                            Box(Modifier.size(132.dp).background(Panel,RoundedCornerShape(12.dp)))
+                            Box(Modifier.padding(top=10.dp,bottom=22.dp).size(88.dp,12.dp).background(Panel,CircleShape))
+                        }
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -347,32 +383,6 @@ private fun LazyListScope.feed(ui: MusicUi, unit:Float, openWave:(Offset,String?
 fun LoadingOrRetry(error: String?, retry: ()->Unit) {
     if(error!=null) Message(error,"Повторить",retry) else Box(Modifier.fillMaxWidth().padding(30.dp),contentAlignment=Alignment.Center) {
         CircularProgressIndicator(Modifier.size(26.dp),strokeWidth=2.dp)
-    }
-}
-
-private fun LazyListScope.genreShelf(ui:MusicUi) {
-    item { Header("Жанры") }
-    item {
-        BoxWithConstraints(Modifier.fillMaxWidth()) {
-            val width=maxWidth*.54f
-            LazyRow(contentPadding=PaddingValues(horizontal=18.dp),horizontalArrangement=Arrangement.spacedBy(12.dp)) {
-                items(stations.entries.filter { it.key.startsWith("genre:") }.chunked(2)) { entries ->
-                    Column(verticalArrangement=Arrangement.spacedBy(10.dp)) {
-                        entries.forEach { (key,title) ->
-                            val color=spectrum(key)
-                            Row(Modifier.width(width).heightIn(min=62.dp).clip(RoundedCornerShape(13.dp))
-                                .background(Brush.linearGradient(listOf(lerp(color.b,Color.Black,.43f),lerp(color.a,Color.Black,.54f))))
-                                .clickable { ui.playStation(key,title) }.padding(horizontal=13.dp),
-                                verticalAlignment=Alignment.CenterVertically) {
-                                Icon(Icons.Rounded.PlayArrow,null)
-                                Text(title,Modifier.weight(1f),fontSize=16.sp,fontWeight=FontWeight.SemiBold)
-                                Box(Modifier.size(44.dp).stationArt(color))
-                            }
-                        }
-                    }
-                }
-            }
-        }
     }
 }
 
@@ -392,7 +402,6 @@ private fun LazyListScope.browseFeed(ui: MusicUi) {
             }
         }
     }
-    if(lib.uid!=null) genreShelf(ui)
     if(lib.releases.isNotEmpty()) {
         item { Header("Новые релизы") }
         item { Gallery(lib.releases,ui) }
@@ -402,7 +411,7 @@ private fun LazyListScope.browseFeed(ui: MusicUi) {
         if(lib.chart.any { it.artistId!=null }) {
             item { Header("Исполнители") }
             item { Gallery(lib.chart.filter { it.artistId!=null }.distinctBy { it.artistId }.take(14)
-                .map { Section("artist",it.artistId!!,it.artist.substringBefore(","),"Исполнитель",it.cover) },ui,true) }
+                .map { it.credits.firstOrNull() ?: Section("artist",it.artistId!!,it.artist.substringBefore(","),"Исполнитель",it.cover) },ui,true) }
         }
         item { Header("Чарт Яндекс Музыки") }
         songList(ui,lib.chart,"Чарт",numbers=true)

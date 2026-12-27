@@ -8,14 +8,14 @@ import ru.combogame.yamusicx.ui.components.Art
 
 data class TrackInfo(val title: String?, val artist: String?, val art: Art?, val durationMs:Long? = null)
 
-internal fun readInfo(context: Context, uri: Uri): TrackInfo? = try {
+internal fun readInfo(context: Context, uri: Uri, includeCover: Boolean = true): TrackInfo? = try {
     val reader = MediaMetadataRetriever()
     try {
         reader.setDataSource(context, uri)
         fun tag(key: Int) = reader.extractMetadata(key)?.trim()?.takeIf { it.isNotEmpty() }
         TrackInfo(tag(MediaMetadataRetriever.METADATA_KEY_TITLE),
             tag(MediaMetadataRetriever.METADATA_KEY_ARTIST),
-            reader.embeddedPicture?.let(::decodeCover),
+            if (includeCover) reader.embeddedPicture?.let(::decodeCover) else null,
             tag(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull())
     } finally {
         reader.release()

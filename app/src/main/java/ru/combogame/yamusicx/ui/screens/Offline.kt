@@ -46,35 +46,16 @@ internal fun OfflinePage(ui:MusicUi,bottom:Dp,files:()->Unit) {
     val current=ui.local.playback
     val context=LocalContext.current
     var deleting by remember { mutableStateOf<CopyEntry?>(null) }
-    var clear by remember { mutableStateOf(false) }
     var filter by rememberSaveable { mutableStateOf("") }
     val tracks=remember(store.entries,filter) {
         store.entries.filter { it.item.mediaMetadata.title.toString().contains(filter.trim(),true) }
     }
-    LaunchedEffect(store) { store.updateCache() }
     val listState=rememberLazyListState()
     LaunchedEffect(filter) { if(filter.isNotBlank()) listState.scrollToItem(0) }
     Box(Modifier.padding(horizontal=16.dp)) { OfflineProgress(store) }
     LazyColumn(Modifier.padding(bottom=bottom),state=listState,contentPadding=PaddingValues(16.dp)) {
         item {
-            Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(20.dp)).background(Panel).padding(16.dp),
-                verticalArrangement=Arrangement.spacedBy(10.dp)) {
-                Text("Офлайн · ${store.entries.size}",fontSize=21.sp,fontWeight=FontWeight.Bold)
-                Text("Копии · ${sizeText(store.used)} из ${store.limit} МБ",color=Muted)
-                LinearProgressIndicator(progress={ (store.used.toFloat()/(store.limit*MIB)).coerceAtMost(1f) },
-                    modifier=Modifier.fillMaxWidth())
-                Row(Modifier.horizontalScroll(rememberScrollState()),horizontalArrangement=Arrangement.spacedBy(6.dp)) {
-                    limits.forEach { mb ->
-                        Chip(if(mb<1024) "$mb МБ" else "${mb/1024} ГБ",store.limit==mb) { store.setQuota(mb) }
-                    }
-                }
-                if(store.used>store.limit*MIB) Text("Лимит превышен. Копии сохранены.",color=MaterialTheme.colorScheme.error)
-                HorizontalDivider()
-                Row(verticalAlignment=Alignment.CenterVertically) {
-                    Text("Кэш обложек · ${sizeText(store.cache)}",Modifier.weight(1f))
-                    TextButton(enabled=!store.busy && store.cache>0,onClick={ clear=true }) { Text("Очистить") }
-                }
-            }
+            StorageCard(store)
             Text("Офлайн Яндекс Музыки недоступен. Во вкладке «Файлы» нажмите ↓ у своего трека, чтобы сохранить копию.",
                 Modifier.padding(vertical=12.dp),fontSize=14.sp,color=Muted)
             if(store.entries.isEmpty()) OutlinedButton(onClick=files) { Text("Мои файлы") }
@@ -100,18 +81,48 @@ internal fun OfflinePage(ui:MusicUi,bottom:Dp,files:()->Unit) {
             }
         }
     }
-    val entry=deleting
-    if(clear || entry!=null) {
-        fun dismiss() { clear=false; deleting=null }
-        val queued=entry!=null && current?.items?.any { it.requestMetadata.mediaUri==entry.item.requestMetadata.mediaUri }==true
-        AlertDialog(onDismissRequest=::dismiss,
-            title={ Text(if(clear) "Очистить кэш обложек?" else if(queued) "Копия в очереди" else "Удалить копию?") },
-            text={ Text(if(clear) "Аудиофайлы сохранятся." else if(queued) "Сначала уберите трек из очереди или закройте её."
-                else "${entry?.item?.mediaMetadata?.title}\nИсходный файл сохранится.") },
+    deleting?.let { entry ->
+        val queued=current?.items?.any { it.requestMetadata.mediaUri==entry.item.requestMetadata.mediaUri }==true
+        AlertDialog(onDismissRequest={ deleting=null },
+            title={ Text(if(queued) "Копия в очереди" else "Удалить копию?") },
+            text={ Text(if(queued) "Сначала уберите трек из очереди или закройте её."
+                else "${entry.item.mediaMetadata.title}\nИсходный файл сохранится.") },
             confirmButton={ if(!queued) TextButton(onClick={
-                if(entry==null) store.clearCovers() else store.remove(entry)
-                dismiss()
-            }) { Text(if(clear) "Очистить" else "Удалить") } },
-            dismissButton={ TextButton(onClick=::dismiss) { Text(if(queued) "Закрыть" else "Отмена") } })
+                store.remove(entry)
+                deleting=null
+            }) { Text("Удалить") } },
+            dismissButton={ TextButton(onClick={ deleting=null }) { Text(if(queued) "Закрыть" else "Отмена") } })
     }
+}
+
+@Composable
+internal fun StorageCard(store: OfflineModel) {
+    var clear by remember { mutableStateOf(false) }
+    LaunchedEffect(store) { store.updateCache() }
+    Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(20.dp)).background(Panel).padding(16.dp),
+        verticalArrangement=Arrangement.spacedBy(10.dp)) {
+        Text("Офлайн · ${store.entries.size}",fontSize=21.sp,fontWeight=FontWeight.Bold)
+        Text("Копии · ${sizeText(store.used)} из ${store.limit} МБ",color=Muted)
+        LinearProgressIndicator(progress={ (store.used.toFloat()/(store.limit*MIB)).coerceAtMost(1f) },
+            modifier=Modifier.fillMaxWidth())
+        Row(Modifier.horizontalScroll(rememberScrollState()),horizontalArrangement=Arrangement.spacedBy(6.dp)) {
+            limits.forEach { mb ->
+                Chip(if(mb<1024) "$mb МБ" else "${mb/1024} ГБ",store.limit==mb) { store.setQuota(mb) }
+            }
+        }
+        if(store.used>store.limit*MIB) Text("Лимит превышен. Копии сохранены.",color=MaterialTheme.colorScheme.error)
+        HorizontalDivider()
+        Row(verticalAlignment=Alignment.CenterVertically) {
+            Text("Кэш обложек · ${sizeText(store.cache)}",Modifier.weight(1f))
+            TextButton(enabled=!store.busy && store.cache>0,onClick={ clear=true }) { Text("Очистить") }
+        }
+    }
+    if(clear) AlertDialog(onDismissRequest={ clear=false },
+        title={ Text("Очистить кэш обложек?") },
+        text={ Text("Аудиофайлы сохранятся.") },
+        confirmButton={ TextButton(onClick={
+            store.clearCovers()
+            clear=false
+        }) { Text("Очистить") } },
+        dismissButton={ TextButton(onClick={ clear=false }) { Text("Отмена") } })
 }

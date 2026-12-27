@@ -4,6 +4,14 @@ import android.content.ComponentName
 import androidx.activity.compose.setContent
 import androidx.compose.ui.unit.dp
 import ru.combogame.yamusicx.ui.screens.CollectionPage
+import ru.combogame.yamusicx.ui.screens.LyricsSettings
+import ru.combogame.yamusicx.ui.screens.LyricsView
+import ru.combogame.yamusicx.data.yandex.LyricsPolicy
+import ru.combogame.yamusicx.data.yandex.LyricsRepository
+import ru.combogame.yamusicx.data.yandex.MusicApi
+import ru.combogame.yamusicx.data.yandex.Song
+import kotlinx.coroutines.flow.single
+import kotlinx.coroutines.runBlocking
 import ru.combogame.yamusicx.ui.screens.MusicUi
 import ru.combogame.yamusicx.ui.theme.Appearance
 import ru.combogame.yamusicx.ui.theme.Oled
@@ -44,9 +52,9 @@ class LocalPlaybackTest {
         return File(ui.activity.cacheDir, "silence.wav").apply { writeBytes(bytes.array()) }
     }
 
-    private fun session(block: (MediaController, File) -> Unit) {
+    private fun session(silenceSeconds: Int = 2, block: (MediaController, File) -> Unit) {
         val context = ui.activity
-        val file = silence()
+        val file = silence(16000 * silenceSeconds)
         val future = ui.runOnUiThread {
             MediaController.Builder(context, SessionToken(context, ComponentName(context, PlaybackService::class.java))).buildAsync()
         }
@@ -251,6 +259,34 @@ class LocalPlaybackTest {
         }
     }
 
+    @androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
+    @Test fun folderMetadataSelectsTheWaveSourceAndFallsBackWithoutChangingTheEntry() {
+        val store = Originals(ui.activity,"test-tags")
+        val uri = Uri.fromFile(silence())
+        val info = requireNotNull(readInfo(ui.activity,uri,includeCover=false))
+        val file = requireNotNull(originalFile("Artist - Song.wav",uri.toString(),info.title,info.artist,
+            requireNotNull(info.durationMs)))
+        val song = ru.combogame.yamusicx.data.yandex.Song("37","Song","Artist",2000)
+        val entry = remoteItem(song,"Моя волна","user:onyourwave")
+        try {
+            store.prefs.edit().putStringSet("index:test-tags",setOf(file.encode())).apply()
+            val selected = store.route(entry)
+            assertEquals(Recording(file.uri,false),selected.recording)
+            assertEquals(uri,selected.localConfiguration?.uri)
+            assertEquals(song,selected.asSong())
+            assertNull(store.route(remoteItem(song.copy(artist="Other"),"Search")).recording)
+            val fallback = store.route(selected,setOf(file.uri))
+            assertNull(fallback.recording)
+            assertEquals(entry.requestMetadata.mediaUri,fallback.localConfiguration?.uri)
+            assertEquals(entry.mediaId,fallback.mediaId)
+            assertEquals(entry.station,fallback.station)
+            store.prefs.edit().remove("index:test-tags").apply()
+            assertNull(store.route(selected).recording)
+        } finally {
+            store.prefs.edit().remove("index:test-tags").apply()
+        }
+    }
+
     @Test fun restoredQueueRechecksProfileAndNeverSerializesReplacement() {
         val entry = remoteItem(ru.combogame.yamusicx.data.yandex.Song("35","Same","Name",explicit=true),"Search")
         val store = Originals(ui.activity,"test-a")
@@ -377,7 +413,9 @@ class LocalPlaybackTest {
             processor.flush(androidx.media3.common.audio.AudioProcessor.StreamMetadata.DEFAULT)
             save(FxSettings())
             val original = ByteArray(4096).also { pcm.rewind(); pcm.get(it) }
+            WaveLevel.current()
             assertArrayEquals(original,runBlock())
+            assertEquals(3000f/32768f,requireNotNull(WaveLevel.current()),.0001f)
             assertTrue(processor.measuredAt > 0L)
             assertEquals(48000,processor.rate)
             val raised = FxSettings(true,listOf(6,0,0,0,0,0))
@@ -462,6 +500,38 @@ class LocalPlaybackTest {
         ui.onNodeWithText("Открыть LRC или TXT").assertIsDisplayed()
     }
 
+    @Test fun lyricsSwitchShowsCachedTimingWithNetworkOff() = session { player,_ ->
+        val context=ui.activity
+        val prefs=context.getSharedPreferences("appearance",0)
+        val before=prefs.all["lyricsOnline"] as? Boolean
+        try {
+            prefs.edit().putBoolean("lyricsOnline",true).apply()
+            val song=Song(System.currentTimeMillis().toString(),"Тест кэша","Тест",30_000)
+            val store=LyricsRepository(context.cacheDir,MusicApi.profile) { _,_ -> "[00:00.01]Проверка кэша" }
+            runBlocking { store.load(song,LyricsPolicy()).single() }
+            val item=remoteItem(song,"Тест")
+            val track=Playback(player,item.requestMetadata.mediaUri,song.title,false,false,false,
+                Player.REPEAT_MODE_OFF,0,listOf(item.mediaId),listOf(song.title),listOf(item),false)
+            val look=Appearance(context)
+            ui.runOnUiThread {
+                context.setContent { Oled(look) { androidx.compose.foundation.layout.Column { LyricsSettings() } } }
+            }
+            ui.onNodeWithText("Искать тексты в сети").performClick()
+            ui.onNodeWithText("Искать в LRCLIB").assertDoesNotExist()
+            assertFalse(prefs.getBoolean("lyricsOnline",true))
+            ui.runOnUiThread {
+                context.setContent { Oled(look) { LyricsView(track,androidx.compose.ui.Modifier) } }
+            }
+            ui.waitUntil(5000) { ui.onAllNodesWithText("Проверка кэша").fetchSemanticsNodes().isNotEmpty() }
+            ui.onNodeWithText("Кэш · LRCLIB").assertIsDisplayed()
+            ui.onNodeWithContentDescription("Выключить автопрокрутку").assertIsDisplayed()
+        } finally {
+            val edit=prefs.edit()
+            if(before==null) edit.remove("lyricsOnline") else edit.putBoolean("lyricsOnline",before)
+            edit.apply()
+        }
+    }
+
     @Test fun localLyricsFollowFileAndSeek() = session { player,file ->
         val uri = Uri.fromFile(file)
         val saved = lyricsFile(ui.activity, uri)
@@ -506,6 +576,272 @@ class LocalPlaybackTest {
         ui.onNodeWithContentDescription("Первый").performTouchInput { swipeDown() }
         ui.onNodeWithContentDescription("Свернуть").assertDoesNotExist()
         ui.runOnUiThread { assertFalse(player.playWhenReady) }
+    }
+
+    @Test fun coverTracksFingerCancelsAndRespectsQueueEdges() = session { player,file ->
+        ui.runOnUiThread {
+            player.setMediaItems(listOf("Начало","Конец").mapIndexed { i,name -> localItem(Uri.fromFile(file),name,i) })
+            player.prepare()
+        }
+        ui.waitUntil(5000) { ui.onAllNodesWithText("Начало").fetchSemanticsNodes().isNotEmpty() }
+        ui.onNodeWithText("Начало").performClick()
+        val first=ui.onNodeWithContentDescription("Начало")
+        val origin=first.fetchSemanticsNode().boundsInRoot
+        first.performTouchInput {
+            down(center)
+            moveBy(androidx.compose.ui.geometry.Offset(-width*.33f,0f),100)
+        }
+        ui.waitForIdle()
+        assertTrue(first.fetchSemanticsNode().boundsInRoot.right < origin.right - origin.width*.2f)
+        first.performTouchInput { cancel() }
+        ui.waitForIdle()
+        assertEquals(origin.right,first.fetchSemanticsNode().boundsInRoot.right,1f)
+        first.performTouchInput { swipeRight() }
+        ui.runOnIdle { assertEquals(0,player.currentMediaItemIndex) }
+        ui.onNodeWithContentDescription("Следующий").performClick()
+        ui.waitUntil(5000) { ui.runOnUiThread { player.currentMediaItemIndex==1 } }
+        ui.onNodeWithContentDescription("Конец").performTouchInput { swipeLeft() }
+        ui.runOnIdle { assertEquals(1,player.currentMediaItemIndex) }
+        ui.onNodeWithContentDescription("Следующий").assertIsNotEnabled()
+        ui.onNodeWithContentDescription("Предыдущий").performClick()
+        ui.waitUntil(5000) { ui.runOnUiThread { player.currentMediaItemIndex==0 } }
+        ui.onNodeWithContentDescription("Начало").assertIsDisplayed()
+        ui.runOnIdle { assertFalse(player.playWhenReady) }
+    }
+
+    @Test fun disabledMotionKeepsCoverStillButAllowsConsecutiveSwipes() = session { player,file ->
+        val settings = ui.activity.getSharedPreferences("appearance",0)
+        val original = settings.getBoolean("animations",true)
+        try {
+            ui.onNodeWithContentDescription("Профиль").performClick()
+            ui.onNodeWithContentDescription("Настройки").performClick()
+            ui.onNodeWithText("Внешний вид").performClick()
+            val toggle = ui.onNodeWithText("Анимация волны и плеера").performScrollTo()
+            if (original) toggle.performClick()
+            toggle.assertIsOff()
+            ui.onNodeWithContentDescription("Назад").performClick()
+            ui.onNodeWithContentDescription("Назад").performClick()
+            ui.runOnUiThread {
+                player.setMediaItems(List(3) { localItem(Uri.fromFile(file),"Без движения $it",it) })
+                player.prepare()
+            }
+            ui.waitUntil(5000) { ui.onAllNodesWithText("Без движения 0").fetchSemanticsNodes().isNotEmpty() }
+            ui.onNodeWithText("Без движения 0").performClick()
+            val first = ui.onNodeWithContentDescription("Без движения 0")
+            val before = first.fetchSemanticsNode().boundsInRoot
+            first.performTouchInput {
+                down(center)
+                moveBy(androidx.compose.ui.geometry.Offset(-width*.38f,0f),110)
+            }
+            ui.waitForIdle()
+            assertEquals(before, first.fetchSemanticsNode().boundsInRoot)
+            first.performTouchInput { up() }
+            ui.waitUntil(5000) { ui.runOnUiThread { player.currentMediaItemIndex==1 } }
+            ui.onNodeWithContentDescription("Без движения 1").performTouchInput { swipeLeft() }
+            ui.waitUntil(5000) { ui.runOnUiThread { player.currentMediaItemIndex==2 } }
+            ui.onNodeWithContentDescription("Без движения 2").assertIsDisplayed()
+        } finally {
+            settings.edit().putBoolean("animations",original).apply()
+        }
+    }
+
+    @Test fun notificationTransportControlsTheSameSession() = session(silenceSeconds = 25) { player,file ->
+        val manager = ui.activity.getSystemService(android.app.NotificationManager::class.java)
+        @Suppress("DEPRECATION")
+        fun token() = manager.activeNotifications.firstNotNullOfOrNull {
+            it.notification.extras?.getParcelable<android.media.session.MediaSession.Token>(
+                android.app.Notification.EXTRA_MEDIA_SESSION)
+        }
+        try {
+            ui.runOnUiThread {
+                player.setMediaItems(List(3) { localItem(Uri.fromFile(file),"Music $it",it) },1,6500)
+                player.prepare()
+                player.play()
+            }
+            ui.waitUntil(8000) { token()!=null && ui.runOnUiThread { player.isPlaying } }
+            val platform = android.media.session.MediaController(ui.activity,requireNotNull(token()))
+            val controls = platform.transportControls
+            val expected = android.media.session.PlaybackState.ACTION_PAUSE or
+                android.media.session.PlaybackState.ACTION_SKIP_TO_PREVIOUS or
+                android.media.session.PlaybackState.ACTION_SKIP_TO_NEXT
+            ui.waitUntil(5000) { ((platform.playbackState?.actions ?: 0L) and expected)==expected }
+            controls.pause()
+            ui.waitUntil(5000) { ui.runOnUiThread { !player.playWhenReady } }
+            controls.skipToPrevious()
+            ui.waitUntil(5000) { ui.runOnUiThread { player.currentMediaItemIndex==0 && !player.playWhenReady } }
+            controls.skipToNext()
+            ui.waitUntil(5000) { ui.runOnUiThread { player.currentMediaItemIndex==1 } }
+            controls.play()
+            ui.waitUntil(5000) { ui.runOnUiThread { player.isPlaying } }
+        } finally {
+            ui.runOnUiThread { player.stop(); player.clearMediaItems() }
+        }
+    }
+
+    @Test fun homeBannerTogglesOnlyTheCurrentWaveWithoutRestartingIt() = session(silenceSeconds = 30) { player,file ->
+        val song = Song("542","Проверка баннера","Артист",30000)
+        // Stay clear of the last four items so the station never requests a refill.
+        val queue = List(6) { remoteItem(song,"Моя волна","user:onyourwave") }
+        val prefs = Originals(ui.activity).prefs
+        val local = LocalPlayer()
+        val listener = object : Player.Listener {
+            override fun onEvents(player: Player, events: Player.Events) = local.update(player as MediaController)
+        }
+        var tab = 0
+        try {
+            prefs.edit().putString("manual:guest:542",Uri.fromFile(file).toString()).apply()
+            ui.runOnUiThread {
+                player.addListener(listener)
+                player.setMediaItems(queue,1,8000L)
+                player.prepare()
+                local.update(player)
+                val look = Appearance(ui.activity)
+                val model = androidx.lifecycle.ViewModelProvider(ui.activity)[OfflineModel::class.java]
+                val library = LibraryModel()
+                LibraryModel::class.java.getDeclaredMethod("setUid",String::class.java)
+                    .apply { isAccessible=true }.invoke(library,"fixture")
+                val music = MusicUi(library,local,look,model,{ tab=it },{})
+                ui.activity.setContent {
+                    Oled(look) { ru.combogame.yamusicx.ui.screens.Home(music,0,emptyMap(),true) {} }
+                }
+            }
+            ui.waitUntil(5000) { ui.runOnUiThread { player.playbackState == Player.STATE_READY } }
+            ui.onNodeWithText("Продолжить").assertIsDisplayed().performClick()
+            ui.waitUntil(5000) { ui.runOnUiThread { player.isPlaying && player.currentPosition > 8000L } }
+            ui.onNodeWithText("Пауза").assertIsDisplayed().performClick()
+            ui.waitUntil(5000) { ui.runOnUiThread { !player.playWhenReady && !player.isPlaying } }
+            ui.onNodeWithText("Продолжить").assertIsDisplayed()
+            ui.runOnIdle {
+                assertEquals(0,tab)
+                assertEquals(1,player.currentMediaItemIndex)
+                assertEquals(queue.map { it.mediaId },List(player.mediaItemCount) { player.getMediaItemAt(it).mediaId })
+                assertTrue(player.currentPosition >= 8000L)
+                // Same track, now outside the station.
+                player.setMediaItem(remoteItem(song,"Мои треки"))
+                player.prepare()
+                player.play()
+            }
+            ui.waitUntil(5000) { ui.runOnUiThread { player.isPlaying && local.playback?.playing == true } }
+            ui.onNodeWithText("Слушать").assertIsDisplayed()
+            ui.onNodeWithText("Пауза").assertDoesNotExist()
+        } finally {
+            ui.runOnUiThread {
+                player.removeListener(listener)
+                player.stop()
+                player.clearMediaItems()
+            }
+            prefs.edit().remove("manual:guest:542").apply()
+        }
+    }
+
+    @Test fun waveHasOneTransportWithTitleArtistAndProgress() = session(silenceSeconds = 30) { player,file ->
+        // Keep the first item playing until we pause it, even on a slow renderer.
+        val song = Song("541","Проверка волны","Артист",30000,artistId="87")
+        val station = "user:onyourwave"
+        val prefs = Originals(ui.activity).prefs
+        val local = LocalPlayer()
+        val listener = object : Player.Listener {
+            override fun onEvents(player: Player, events: Player.Events) = local.update(player as MediaController)
+        }
+        var opened = false
+        lateinit var music: MusicUi
+        try {
+            prefs.edit().putString("manual:guest:541",Uri.fromFile(file).toString()).apply()
+            ui.runOnUiThread {
+                player.addListener(listener)
+                player.setMediaItems(List(6) { remoteItem(song.copy(title=song.title+" $it"),"Моя волна",station) })
+                player.prepare()
+                local.update(player)
+                val look = Appearance(ui.activity)
+                val model = androidx.lifecycle.ViewModelProvider(ui.activity)[OfflineModel::class.java]
+                // Bypass connect() so this fixture never starts account requests.
+                val library = LibraryModel()
+                LibraryModel::class.java.getDeclaredMethod("setUid",String::class.java)
+                    .apply { isAccessible=true }.invoke(library,"fixture")
+                music = MusicUi(library,local,look,model,{}, { opened=true })
+                ui.activity.setContent {
+                    Oled(look) {
+                        // Verify navigation without loading the artist from the network.
+                        if (music.detail == null) ru.combogame.yamusicx.ui.screens.Home(music,2,emptyMap(),true) {}
+                    }
+                }
+            }
+            ui.onNodeWithText(song.title+" 0").assertIsDisplayed().performClick()
+            ui.runOnIdle { assertTrue(opened) }
+            ui.onNodeWithContentDescription("Мне нравится").assertHasClickAction()
+            val timeline = ui.onNodeWithContentDescription("Прогресс трека").assertIsDisplayed()
+            ui.onNodeWithContentDescription("Меню трека").assertHasClickAction()
+            ui.runOnIdle { assertEquals(0,player.currentMediaItemIndex) }
+            ui.onNodeWithContentDescription("Слушать").performClick()
+            ui.waitUntil(5000) { ui.runOnUiThread { player.isPlaying && player.currentPosition > 0 } }
+            ui.onNodeWithContentDescription("Пауза").performClick()
+            ui.waitUntil(5000) { ui.runOnUiThread { !player.playWhenReady && !player.isPlaying } }
+            ui.runOnIdle {
+                assertEquals(0,player.currentMediaItemIndex)
+                assertTrue(player.hasNextMediaItem())
+            }
+            timeline.performTouchInput { click(center.copy(x=width*.515f)) }
+            ui.waitUntil(5000) { ui.runOnUiThread { player.currentPosition in 15000..15999 } }
+            ui.onNodeWithText("00:15").assertIsDisplayed()
+            timeline.performTouchInput { swipe(center,center.copy(x=width*.78f),350) }
+            ui.waitUntil(5000) { ui.runOnUiThread { player.currentPosition in 20500..26000 } }
+            ui.runOnIdle { assertFalse(player.playWhenReady) }
+            val previous = ui.onNodeWithContentDescription("Предыдущий")
+            previous.assertIsDisplayed().performClick()
+            ui.waitUntil(5000) { ui.runOnUiThread { player.currentPosition==0L } }
+            ui.runOnIdle { assertEquals(0,player.currentMediaItemIndex) }
+            ui.onNodeWithContentDescription("Следующий").performClick()
+            ui.waitUntil(5000) {
+                ui.runOnUiThread { player.currentMediaItemIndex == 1 && local.playback?.index == 1 }
+            }
+            ui.runOnIdle { assertFalse(player.playWhenReady) }
+            ui.onNodeWithText(song.title+" 1").assertIsDisplayed()
+            previous.performClick()
+            ui.waitUntil(5000) {
+                ui.runOnUiThread { player.currentMediaItemIndex == 0 && local.playback?.index == 0 }
+            }
+            ui.runOnIdle { assertFalse(player.playWhenReady) }
+            ui.onNodeWithText(song.title+" 0").assertIsDisplayed()
+            ui.onNodeWithText(song.artist).performClick()
+            ui.runOnIdle { assertEquals(song.artistId,music.detail?.id) }
+        } finally {
+            ui.runOnUiThread {
+                player.removeListener(listener)
+                player.stop()
+                player.clearMediaItems()
+            }
+            prefs.edit().remove("manual:guest:541").apply()
+        }
+    }
+
+    @Test fun replacementBadgeAndWaveDislikeAreBoundToThePlayingEntry() = session { player,file ->
+        val prefs = Originals(ui.activity).prefs
+        val song = Song("541","Проверка меню","Артист",2000,explicit=true,batch="test")
+        val entries = List(6) { restoreRow(queueRow(remoteItem(song,"Моя волна","user:onyourwave"))!!,it) }
+        assertEquals("test",entries.first().asSong()?.batch)
+        assertNull(restoreRow(queueRow(remoteItem(song,"Очередь"))!!,0).asSong()?.batch)
+        try {
+            prefs.edit().putString("manual:guest:541",Uri.fromFile(file).toString()).apply()
+            ui.runOnUiThread {
+                player.setMediaItems(entries)
+                player.prepare()
+            }
+            ui.waitUntil(5000) { AudioState.details?.recording != null }
+            ui.onNode(hasText(song.title) and hasContentDescription("Без цензуры · ручная замена")).performClick()
+            ui.onNodeWithText("✦ YAX · Без цензуры").assertIsDisplayed()
+            ui.onNodeWithContentDescription("Ненормативная лексика").assertIsDisplayed()
+            ui.onNodeWithContentDescription("Не нравится в Волне").assertDoesNotExist()
+            ui.onNodeWithContentDescription("Меню").performClick()
+            ui.onNodeWithText("Сменить ручную замену").assertDoesNotExist()
+            ui.onNodeWithText("Не нравится в Волне").performClick()
+            ui.waitUntil(5000) { ui.runOnUiThread { player.currentMediaItem?.mediaId==entries[1].mediaId } }
+            ui.runOnUiThread { player.stop() }
+            ui.waitUntil(5000) { AudioState.details == null }
+            ui.onNodeWithText("✦ YAX · Без цензуры").assertDoesNotExist()
+        } finally {
+            ui.runOnUiThread { player.stop(); player.clearMediaItems() }
+            prefs.edit().remove("manual:guest:541").apply()
+        }
     }
 
     @Test fun queueActions() = session { player,file ->

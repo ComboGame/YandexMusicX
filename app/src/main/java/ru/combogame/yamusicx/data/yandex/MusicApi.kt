@@ -14,6 +14,18 @@ import java.util.concurrent.TimeUnit
 
 class MusicFailure(val reason: String) : IOException(reason)
 
+internal data class AccountCard(val name: String?, val photo: String?, val plus: Boolean?)
+
+internal fun accountCard(status: JSONObject, uid: String): AccountCard? {
+    val account = status.optJSONObject("account") ?: return null
+    if (uid.isBlank() || account.optString("uid") != uid) return null
+    val name = (account.opt("displayName") as? String)?.trim()?.takeIf { it.isNotEmpty() }
+    val avatar = (account.opt("avatarHash") as? String)
+        ?.takeIf { it.matches(Regex("[a-zA-Z0-9_-]+(?:/[a-zA-Z0-9_-]+)?")) }
+        ?.let { "https://avatars.yandex.net/get-yapic/$it/islands-200" }
+    return AccountCard(name,avatar,status.optJSONObject("plus")?.opt("hasPlus") as? Boolean)
+}
+
 object MusicApi {
     @Volatile var profile: String? = null
         private set
@@ -56,6 +68,9 @@ object MusicApi {
 
     private fun get(path: String, vararg params: Pair<String,String>) = request(path,params.toMap()) as JSONObject
     fun account(): String? = get("account/status").optJSONObject("account")?.optLong("uid")?.takeIf { it > 0 }?.toString()
+
+    internal suspend fun accountCard(uid: String) =
+        accountCard(asyncGet("account/status",emptyMap()),uid)
     fun releases(): List<Section> {
         val ids=releaseIds(get("landing3/new-releases")).take(32)
         if(ids.isEmpty()) return emptyList()
@@ -91,8 +106,30 @@ object MusicApi {
         request("users/$uid/likes/tracks/$op",post=FormBody.Builder().add("track-ids",id).build())
     }
     fun playlists(uid: String) = sections(request("users/$uid/playlists/list") as JSONArray,"playlist")
+    private fun artistPath(id: String): String {
+        require(id.matches(Regex("[0-9]{1,20}")))
+        return "artists/$id"
+    }
+
+    internal suspend fun artist(id: String): ArtistProfile {
+        val data = asyncGet("${artistPath(id)}/brief-info",emptyMap())
+        return artistProfile(id,data) ?: throw MusicFailure("Карточка исполнителя недоступна")
+    }
+
+    internal fun followedArtists(uid: String): Set<String>? {
+        val items = request("users/$uid/likes/artists") as? JSONArray ?: return null
+        return followedArtistIds(items)
+    }
+
+    internal fun followArtist(uid: String, id: String, follow: Boolean) {
+        require(id.matches(Regex("[0-9]{1,20}")))
+        val action = if (follow) "add-multiple" else "remove"
+        val result = request("users/$uid/likes/artists/$action",post=FormBody.Builder().add("artist-ids",id).build())
+        if (result != "ok") throw MusicFailure("Яндекс не подтвердил изменение подписки")
+    }
+
     fun content(s: Section,page: Int = 0): List<Song> = when (s.type) {
-        "artist" -> songs(get("artists/${s.id}/tracks","page" to page.toString(),"page-size" to "100").optJSONArray("tracks"))
+        "artist" -> songs(get("${artistPath(s.id)}/tracks","page" to page.toString(),"page-size" to "100").optJSONArray("tracks"))
         "album" -> get("albums/${s.id}/with-tracks").getJSONArray("volumes").let { volumes ->
             (0 until volumes.length()).flatMap { songs(volumes.optJSONArray(it)) }
         }
@@ -115,7 +152,8 @@ object MusicApi {
         request("rotor/station/${event.station}/feedback",mapOf("batch-id" to event.batch),body)
     }
 
-    fun lyrics(id: String) = get("tracks/$id/supplement").optJSONObject("lyrics")?.optString("fullLyrics")?.takeIf { it.isNotBlank() }
+    suspend fun lyrics(id: String) = asyncGet("tracks/$id/supplement",emptyMap()).optJSONObject("lyrics")
+        ?.takeUnless { it.isNull("fullLyrics") }?.optString("fullLyrics")?.takeIf { it.isNotBlank() }
 
     internal fun resolve(id: String, quality: QualityMode): Stream {
         if (!id.matches(Regex("[0-9]{1,20}"))) throw MusicFailure("Некорректный трек")

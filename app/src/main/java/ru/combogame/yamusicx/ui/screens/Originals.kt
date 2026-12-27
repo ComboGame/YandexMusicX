@@ -13,10 +13,20 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.tween
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.semantics.clearAndSetSemantics
+import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -29,23 +39,44 @@ import ru.combogame.yamusicx.ui.theme.Green
 import ru.combogame.yamusicx.ui.theme.Muted
 
 @Composable
-internal fun RecordingBadge(recording: Recording, compact: Boolean = false) {
+internal fun RecordingBadge(recording: Recording, compact: Boolean = false, animated: Boolean = true) {
     val green = Color(0xFF40EA88)
     if (compact) {
-        Icon(Icons.Rounded.Headphones,recording.label,Modifier.padding(horizontal=4.dp).size(18.dp),tint=green)
+        Row(Modifier.padding(horizontal=4.dp).clearAndSetSemantics { contentDescription = recording.label },
+            verticalAlignment=Alignment.CenterVertically) {
+            Icon(Icons.Rounded.Headphones,null,Modifier.size(18.dp),tint=green)
+            if (recording.fckCensor) Text("FCK",Modifier.padding(start=3.dp),color=green,
+                fontSize=10.sp,fontWeight=FontWeight.Bold,maxLines=1)
+        }
         return
     }
-    Row(Modifier.padding(top=6.dp).background(Color.Black.copy(.45f),CircleShape)
-        .border(1.dp,green.copy(.8f),CircleShape).padding(horizontal=10.dp,vertical=4.dp),
+    val motion = animated && android.animation.ValueAnimator.areAnimatorsEnabled()
+    val reveal = remember(recording, motion) { Animatable(if (motion) 0f else 1f) }
+    LaunchedEffect(reveal) { if (motion) reveal.animateTo(1f, tween(820)) }
+    Row(Modifier.padding(top=6.dp).graphicsLayer {
+        val progress = (reveal.value * 3f).coerceAtMost(1f)
+        alpha = progress
+        translationY = 5.dp.toPx() * (1f - progress)
+    }.drawBehind {
+        val radius = size.width * .55f
+        val light = Offset(size.width * (.12f + .76f * reveal.value), center.y)
+        drawCircle(Brush.radialGradient(listOf(green.copy(.24f), Color.Transparent), light, radius),
+            radius, light)
+    }.background(Color(0xAA062219),CircleShape)
+        .border(1.dp,green.copy(.5f),CircleShape).padding(horizontal=12.dp,vertical=4.dp),
         verticalAlignment=Alignment.CenterVertically) {
-        Icon(Icons.Rounded.Headphones,null,Modifier.size(15.dp),tint=green)
-        Text(recording.label,Modifier.padding(start=6.dp),color=green,fontSize=12.sp,lineHeight=16.sp,
+        if (recording.fckCensor) {
+            Icon(Icons.Rounded.Headphones,null,Modifier.size(15.dp),tint=green)
+            Spacer(Modifier.width(6.dp))
+        }
+        Text(if (recording.fckCensor) recording.label else "✦ YAX · Без цензуры",
+            color=green, fontWeight=FontWeight.SemiBold, fontSize=12.sp,lineHeight=16.sp,
             maxLines=1,overflow=TextOverflow.Ellipsis)
     }
 }
 
 @Composable
-internal fun OriginalSettings() {
+internal fun OriginalSettings(song: Song?) {
     val context = LocalContext.current
     val store = remember(MusicApi.profile) { Originals(context) }
     var enabled by remember(store) { mutableStateOf(store.enabled) }
@@ -74,7 +105,10 @@ internal fun OriginalSettings() {
         store.prefs.edit().putBoolean("enabled",it).apply()
     }
     Column(Modifier.fillMaxWidth().padding(horizontal=16.dp)) {
-        Text("Для треков и Волны. Назовите файл по ID трека, например 12345.flac. Выбор в меню трека имеет приоритет.",
+        Text("Плеер автоматически ищет замену в FckCensorData по ID трека, в том числе в Моей волне. Сначала проверяет ручную замену и вашу папку. Если замены нет, играет версия Яндекса.",
+            fontSize=13.sp,lineHeight=18.sp,color=Muted)
+        Text("Папка необязательна. Для своих файлов используйте теги, имя «Исполнитель — Трек.flac» или ID «12345.flac».",
+            Modifier.padding(top=10.dp),
             fontSize=13.sp,lineHeight=18.sp,color=Muted)
         Row(verticalAlignment=Alignment.CenterVertically) {
             TextButton(onClick={ picker.launch(tree) },enabled=!busy,modifier=Modifier.weight(1f)) {
@@ -88,38 +122,55 @@ internal fun OriginalSettings() {
                 IconButton(onClick={ scan(null) }) { Icon(Icons.Rounded.LinkOff,"Отключить папку") }
             }
         }
-        if (tree != null && count == 0 && !busy)
-            Text("Нет файлов с уникальными ID в корне папки",fontSize=13.sp,color=Muted)
+        if (tree != null && !busy)
+            Text(if (count == 0) "В корне папки нет подходящих файлов"
+                else "После изменения файлов обновите список. Неоднозначные совпадения пропускаются.",
+                fontSize=13.sp,lineHeight=18.sp,color=Muted)
     }
+    ManualRecording(song,store)
 }
 
 @Composable
-internal fun ManualRecording(song: Song, close: () -> Unit) {
+private fun ManualRecording(song: Song?, store: Originals) {
     val context = LocalContext.current
-    val store = remember(MusicApi.profile) { Originals(context) }
-    val assigned = store.manual(song.id) != null
-    fun save(uri: Uri?) {
+    var pendingId by rememberSaveable { mutableStateOf<String?>(null) }
+    var pendingProfile by rememberSaveable { mutableStateOf<String?>(null) }
+    var assigned by remember(store,song?.id) { mutableStateOf(song != null && store.manual(song.id) != null) }
+    fun save(id: String, uri: Uri?) {
         val result = try {
-            store.setManual(song.id,uri)
+            store.setManual(id,uri)
+            if (id == song?.id) assigned = uri != null
             when {
                 uri == null -> "Ручная замена убрана"
-                !store.enabled -> "Файл сохранён. Включите «Без цензуры» в настройках звука"
+                !store.enabled -> "Файл сохранён. Включите «Без цензуры» в настройках"
                 else -> "Ручная замена сохранена"
             }
         } catch (_: Exception) { "Не удалось сохранить доступ к файлу" }
         Toast.makeText(context,result,Toast.LENGTH_SHORT).show()
-        close()
     }
     val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
-        if (uri != null) save(uri)
+        // The Wave may have advanced while the system picker was open.
+        val id = pendingId
+        pendingId = null
+        if (uri != null && id != null && pendingProfile == MusicApi.profile) save(id,uri)
     }
-    Row(Modifier.fillMaxWidth().clickable { picker.launch(arrayOf("audio/*")) }.padding(16.dp),
+    if (song == null) {
+        Text("Чтобы выбрать файл вручную, откройте трек Яндекса в плеере.",
+            Modifier.padding(16.dp),fontSize=13.sp,lineHeight=18.sp,color=Muted)
+        return
+    }
+    Row(Modifier.fillMaxWidth().clickable {
+        pendingId = song.id
+        pendingProfile = MusicApi.profile
+        picker.launch(arrayOf("audio/*"))
+    }.padding(16.dp),
         verticalAlignment=Alignment.CenterVertically) {
         Icon(Icons.Rounded.Headphones,null,tint=Muted)
         Column(Modifier.padding(start=16.dp).weight(1f)) {
-            Text(if (assigned) "Сменить ручную замену" else "Без цензуры · выбрать файл",fontSize=16.sp)
+            Text(if (assigned) "Сменить ручную замену" else "Выбрать файл вручную",fontSize=16.sp)
+            Text("${song.artist} — ${song.title}",color=Muted,fontSize=13.sp,maxLines=2,overflow=TextOverflow.Ellipsis)
             Text("ID трека · ${song.id}",color=Muted,fontSize=12.sp)
         }
-        if (assigned) IconButton(onClick={ save(null) }) { Icon(Icons.Rounded.LinkOff,"Убрать ручную замену") }
+        if (assigned) IconButton(onClick={ save(song.id,null) }) { Icon(Icons.Rounded.LinkOff,"Убрать ручную замену") }
     }
 }

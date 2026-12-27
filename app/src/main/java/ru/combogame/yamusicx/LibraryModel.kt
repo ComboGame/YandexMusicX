@@ -27,12 +27,22 @@ class LibraryModel : ViewModel() {
     var uid by mutableStateOf<String?>(null)
         private set
     internal val detail=mutableStateOf<Section?>(null)
+    internal val artistParents=ArrayDeque<Section>()
     internal val settings=mutableStateOf("")
     internal val query=mutableStateOf("")
     var releases by mutableStateOf(emptyList<Section>())
+    var loadingReleases by mutableStateOf(false)
+        private set
+    var loadingLists by mutableStateOf(false)
+        private set
     var chart by mutableStateOf(emptyList<Song>())
     var likes by mutableStateOf(emptyList<Song>())
     var likedIds by mutableStateOf(emptyList<String>())
+    internal var followedArtists by mutableStateOf<Set<String>?>(null)
+        private set
+    internal var pendingFollows by mutableStateOf(emptySet<String>())
+        private set
+    private var readingArtists = false
     var playlists by mutableStateOf(emptyList<Section>())
     var chartError by mutableStateOf<String?>(null)
     var likesError by mutableStateOf<String?>(null)
@@ -97,6 +107,7 @@ class LibraryModel : ViewModel() {
     fun connect(account: String?) {
         generation++
         detail.value=null
+        artistParents.clear()
         settings.value=""
         query.value=""
         preview=null
@@ -115,8 +126,13 @@ class LibraryModel : ViewModel() {
         likes = emptyList()
         playlists = emptyList()
         likedIds = emptyList()
+        followedArtists = null
+        pendingFollows = emptySet()
+        readingArtists = false
         pending.clear()
         releases = emptyList()
+        loadingReleases = account != null
+        loadingLists = false
         chart = emptyList()
         mix = PERSONAL
         waveBusy = false
@@ -128,9 +144,11 @@ class LibraryModel : ViewModel() {
         refresh()
         loadLikes()
         loadLists()
+        val epoch = generation
         viewModelScope.launch {
             try { releases=fetch { MusicApi.releases() } }
             catch(e: Exception) { if(e is CancellationException) throw e }
+            finally { if (epoch == generation) loadingReleases = false }
         }
     }
 
@@ -169,11 +187,45 @@ class LibraryModel : ViewModel() {
 
     val moreLikes get() = loaded < likedIds.size
 
+    internal fun loadFollowedArtists() {
+        val account = uid ?: return
+        if (readingArtists || followedArtists != null) return
+        val epoch = generation
+        readingArtists = true
+        viewModelScope.launch {
+            try { followedArtists = fetch { MusicApi.followedArtists(account) } }
+            catch (e: Exception) {
+                // This account may have read access to the catalog only.
+                if (e is CancellationException) throw e
+            } finally { if (epoch == generation) readingArtists = false }
+        }
+    }
+
+    internal fun toggleArtist(id: String) {
+        val account = uid ?: return
+        val following = followedArtists?.contains(id) ?: return
+        if (id in pendingFollows) return
+        val epoch = generation
+        pendingFollows += id
+        viewModelScope.launch {
+            try {
+                fetch { MusicApi.followArtist(account,id,!following) }
+                val current = followedArtists ?: return@launch
+                followedArtists = if (following) current - id else current + id
+            } catch (e: Exception) { if (epoch == generation) message = e.hint() }
+            finally { if (epoch == generation) pendingFollows -= id }
+        }
+    }
+
     fun loadLists() {
         val account = uid ?: return
+        if (loadingLists) return
+        val epoch = generation
+        loadingLists = true
         listsError = null
         viewModelScope.launch {
             try { playlists = fetch { MusicApi.playlists(account) } } catch (e: Exception) { listsError = e.hint() }
+            finally { if (epoch == generation) loadingLists = false }
         }
     }
 

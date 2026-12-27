@@ -19,12 +19,15 @@ internal class WaveSession(private val emit: (WaveEvent) -> Unit) {
     fun playing(id:String,station:String?,batch:String?,track:String?,playing:Boolean,now:Long) {
         if(entry!=id) finish(false,now)
         if(station==null || batch.isNullOrBlank() || track==null) return
-        if(playing && entry==null) {
+        // A restored, paused entry can receive an explicit reaction before the first play.
+        if(entry==null) {
             current=WaveEvent(station,batch,track,"trackStarted",0.0,0.0)
             entry=id
-            send("trackStarted",now)
         }
-        if(playing && started==null) started=now
+        if(playing && started==null) {
+            send("trackStarted",now)
+            started=now
+        }
         if(!playing) pause(now)
     }
 
@@ -39,7 +42,7 @@ internal class WaveSession(private val emit: (WaveEvent) -> Unit) {
 
     fun finish(completed:Boolean,now:Long) {
         pause(now)
-        send(if(completed) "trackFinished" else "skip",now)
+        if ("trackStarted" in sent) send(if(completed) "trackFinished" else "skip",now)
         current=null
         elapsed=0
         entry=null

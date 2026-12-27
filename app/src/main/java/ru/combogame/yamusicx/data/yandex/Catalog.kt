@@ -9,6 +9,9 @@ data class Song(
     val cover: String? = null, val album: String? = null, val artistId: String? = null,
     val explicit: Boolean = false, val genre: String? = null, val albumName: String? = null,
     val batch: String? = null,
+    val credits: List<Section> = emptyList(),
+    val cutoutCover: String? = null,
+    val realId: String? = null,
 )
 
 data class Section(val type: String, val id: String, val name: String, val by: String, val cover: String?)
@@ -22,16 +25,27 @@ data class Results(
 internal fun JSONArray?.objects() = if (this == null) emptyList() else (0 until length()).mapNotNull { optJSONObject(it) }
 private fun JSONObject.str(key: String) = if (isNull(key)) null else optString(key).trim().takeIf { it.isNotBlank() }
 private fun JSONObject.id() = str("id")?.substringBefore(':')?.takeIf { it.matches(Regex("[0-9]{1,20}")) }
+private val realIdPattern = Regex("[1-9][0-9]{0,19}(?::[1-9][0-9]{0,19})?")
+internal fun String.nativeTrackId() = takeIf(realIdPattern::matches)?.substringBefore(':')
+internal fun JSONObject.realTrackId() = str("realId")?.nativeTrackId()
 private fun JSONObject.artists() = optJSONArray("artists").objects().mapNotNull { it.str("name") }.joinToString(", ")
 
 private fun JSONObject.art(): String? {
     val cover = optJSONObject("cover")
     val raw = str("coverUri") ?: cover?.str("uri") ?: cover?.optJSONArray("itemsUri")?.optString(0)
         ?: str("ogImage") ?: return null
-    val url = ("https://" + raw.removePrefix("https://").removePrefix("//").replace("%%","400x400")).toHttpUrlOrNull() ?: return null
+    return artworkUrl(raw)
+}
+
+internal fun artworkUrl(raw: String, size: String = "400x400"): String? {
+    val url = ("https://" + raw.removePrefix("https://").removePrefix("//").replace("%%",size)).toHttpUrlOrNull() ?: return null
     return url.takeIf { it.host in setOf("avatars.yandex.net","avatars.mds.yandex.net","avatars.yandex.ru")
         && it.username.isEmpty() && it.password.isEmpty() && it.port == 443 }?.toString()
 }
+
+// Yandex provides a separate transparent composition for My Wave, not the square artist photo.
+private fun JSONObject.cutout(field: String = "cutoutCover") =
+    optJSONObject(field)?.str("uri")?.let { artworkUrl(it,"orig") }
 
 fun song(data: JSONObject): Song? {
     val item = data.optJSONObject("track") ?: data
@@ -42,7 +56,11 @@ fun song(data: JSONObject): Song? {
     return Song(item.id() ?: return null, if (version == null) title else "$title ($version)",
         item.artists().ifBlank { "Неизвестный исполнитель" },item.optLong("durationMs").coerceAtLeast(0),
         item.art() ?: album?.art(), album?.id(), item.optJSONArray("artists")?.optJSONObject(0)?.id(),
-        item.str("contentWarning") == "explicit" || album?.str("contentWarning") == "explicit", album?.str("genre"),album?.str("title"))
+        item.str("contentWarning") == "explicit" || album?.str("contentWarning") == "explicit", album?.str("genre"),album?.str("title"),
+        credits = sections(item.optJSONArray("artists"),"artist").distinctBy { it.id },
+        cutoutCover = item.cutout() ?: item.optJSONArray("artists")?.optJSONObject(0)?.cutout()
+            ?: item.cutout("artistCutoutCover"),
+        realId = item.realTrackId())
 }
 
 fun songs(items: JSONArray?) = items.objects().mapNotNull(::song)
@@ -61,6 +79,34 @@ internal fun sections(items: JSONArray?, type: String): List<Section> = items.ob
             "playlist" -> o.optJSONObject("owner")?.str("name") ?: "Плейлист"
             else -> o.artists()
         },o.art())
+}
+
+internal data class ArtistProfile(
+    val artist: Section,
+    val likes: Long?,
+    val albums: List<Section>,
+    val similar: List<Section>,
+    val popular: List<Song>
+)
+
+internal fun artistProfile(id: String, data: JSONObject): ArtistProfile? {
+    val raw = data.optJSONObject("artist") ?: return null
+    val artist = sections(JSONArray().put(raw),"artist").firstOrNull { it.id == id } ?: return null
+    val likes = raw.str("likesCount")?.toLongOrNull()?.takeIf { it >= 0 }
+    val albums = listOf("lastReleases","albums","alsoAlbums").flatMap {
+        sections(data.optJSONArray(it),"album")
+    }.distinctBy { it.id }
+    val similar = sections(data.optJSONArray("similarArtists"),"artist").distinctBy { it.id }.filterNot { it.id == id }
+    return ArtistProfile(artist, likes, albums, similar, songs(data.optJSONArray("popularTracks")))
+}
+
+internal fun followedArtistIds(items: JSONArray): Set<String>? {
+    val ids = mutableSetOf<String>()
+    for (i in 0 until items.length()) {
+        val row = items.optJSONObject(i) ?: return null
+        ids += (row.optJSONObject("artist") ?: row).id() ?: return null
+    }
+    return ids
 }
 
 internal fun releaseIds(o: JSONObject): List<String> {

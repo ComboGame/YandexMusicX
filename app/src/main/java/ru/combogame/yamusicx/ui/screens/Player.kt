@@ -19,12 +19,10 @@ import androidx.compose.ui.*
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.*
 import androidx.compose.ui.graphics.vector.ImageVector
-import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.*
-import coil3.compose.AsyncImage
 import kotlinx.coroutines.*
 import ru.combogame.yamusicx.*
 import ru.combogame.yamusicx.data.yandex.*
@@ -35,8 +33,6 @@ import androidx.compose.material.icons.automirrored.rounded.PlaylistPlay
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.input.nestedscroll.*
 import androidx.compose.ui.platform.LocalDensity
-import androidx.compose.ui.draw.blur
-import androidx.compose.ui.draw.scale
 import androidx.compose.foundation.gestures.detectVerticalDragGestures
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.semantics.*
@@ -58,9 +54,9 @@ fun Player(sample: Sample, art: Art?, track: Playback?, info: TrackInfo?, select
     fun toggle(next: Mode) { mode=if(mode==next) Mode.Cover else next }
 
     val cover = if(track!=null) info?.art else art
-    val accent = if(ui.look.dynamic) cover?.tint ?: Color(0xff333038) else Panel
-    val tint by animateColorAsState(accent,tween(460),label="Палитра")
-    val shade = lerp(tint,Color.Black,if(tint.luminance()>.22f) .47f else .26f)
+    val motion = track?.let { rememberCoverMotion(it,ui.look.animations) }
+    val pages = if (track != null) coverPages(track, info, mode == Mode.Cover && motion?.enabled == true)
+        else listOf(CoverPage(0, sample.name, null, sample.title, sample.artist, art))
     val context=LocalContext.current
     val song=track?.song
     val title=song?.title ?: info?.title ?: track?.title ?: sample.title
@@ -92,16 +88,8 @@ fun Player(sample: Sample, art: Art?, track: Playback?, info: TrackInfo?, select
         }
     }
 
-    BoxWithConstraints(Modifier.fillMaxSize().graphicsLayer { translationY = slide.value }.background(Brush.verticalGradient(
-        listOf(shade,lerp(shade,tint,.1f),lerp(shade,Color.Black,.25f))
-    ))) {
-        if(ui.look.dynamic && android.os.Build.VERSION.SDK_INT>=31 && track!=null) {
-            Crossfade(cover,Modifier.matchParentSize(),animationSpec=tween(480),label="Свет обложки") { pic ->
-                if(pic!=null) Image(pic.cover,null,Modifier.fillMaxSize().scale(1.35f).blur(75.dp),
-                    contentScale=ContentScale.Crop,alpha=.43f)
-            }
-            Box(Modifier.matchParentSize().background(Color.Black.copy(.19f)))
-        }
+    BoxWithConstraints(Modifier.fillMaxSize().graphicsLayer { translationY = slide.value }) {
+        PlayerBackdrop(pages,motion,ui.look.dynamic)
         val margin=maxWidth*.0444f
         val top=WindowInsets.statusBars.asPaddingValues().calculateTopPadding()
         val bottom=maxOf(WindowInsets.tappableElement.asPaddingValues().calculateBottomPadding(),
@@ -140,7 +128,9 @@ fun Player(sample: Sample, art: Art?, track: Playback?, info: TrackInfo?, select
                             TrackCover(cover,title,Modifier.size(50.dp).clip(RoundedCornerShape(12.dp)))
                             Column(Modifier.padding(start=18.dp).weight(1f)) {
                                 Text(title,maxLines=1,fontSize=16.sp,lineHeight=21.sp,overflow=TextOverflow.Ellipsis)
-                                Text(artist,color=Color.White.copy(.7f),maxLines=1,fontSize=12.sp,lineHeight=17.sp,overflow=TextOverflow.Ellipsis)
+                                Text(artist,if(song==null) Modifier else Modifier.clickable(onClickLabel="Открыть исполнителя") {
+                                    ui.openArtist(song); close()
+                                },color=Color.White.copy(.7f),maxLines=1,fontSize=12.sp,lineHeight=17.sp,overflow=TextOverflow.Ellipsis)
                             }
                         }
                         LyricsView(track,Modifier.weight(1f))
@@ -157,26 +147,15 @@ fun Player(sample: Sample, art: Art?, track: Playback?, info: TrackInfo?, select
                             Control(Icons.Outlined.Share,"Поделиться",action=song?.let { { shareSong(context,it) } })
                         }
                         Spacer(Modifier.height(start-header-48.dp))
-                        if(track!=null) {
-                            Box(Modifier.size(side).swipeTrack(track).clip(RoundedCornerShape(4))
-                                .border(1.dp,Color.White.copy(.12f),RoundedCornerShape(4))) {
-                                Crossfade(cover,label="Обложка") {
-                                    if(it==null && song?.cover!=null) Artwork(song.cover,Modifier.fillMaxSize())
-                                    else TrackCover(it,title,Modifier.fillMaxSize())
-                                }
-                            }
-                        } else Crossfade(art,label="Обложка") { Cover(it,sample.title,Modifier.size(side)) }
+                        if(track!=null && motion!=null) PlayerCovers(track,pages,motion,side)
+                        else Crossfade(art,animationSpec=tween(if(ui.look.animations) 300 else 0),label="Обложка") {
+                            Cover(it,sample.title,Modifier.size(side))
+                        }
                         Spacer(Modifier.height(room*.6f))
                         Row(Modifier.fillMaxWidth().heightIn(min=textHeight),verticalAlignment=Alignment.CenterVertically) {
-                            Column(Modifier.weight(1f)) {
-                                Text(title,Modifier.basicMarquee(),maxLines=1,fontWeight=FontWeight.SemiBold,fontSize=22.sp,lineHeight=30.sp)
-                                Row(verticalAlignment=Alignment.CenterVertically) {
-                                    if(song?.explicit==true) Text(" E ",Modifier.padding(end=5.dp).border(1.dp,Color.White.copy(.65f),RoundedCornerShape(3.dp)),fontSize=11.sp)
-                                    Text(track?.message ?: artist,maxLines=1,overflow=TextOverflow.Ellipsis,fontSize=16.sp,lineHeight=24.sp,
-                                        color=Color.White.copy(.77f),modifier=if(song==null) Modifier else Modifier.clickable {
-                                            ui.search(song.artist.substringBefore(",")); close()
-                                        })
-                                }
+                            PlayerLabels(pages,motion,track?.message,Modifier.weight(1f)) {
+                                ui.openArtist(it)
+                                close()
                             }
                             if(song!=null) {
                                 val liked=song.id in ui.library.likedIds
@@ -184,7 +163,7 @@ fun Player(sample: Sample, art: Art?, track: Playback?, info: TrackInfo?, select
                                     if(liked) "Убрать из любимых" else "Мне нравится",32) { ui.like(song) }
                             } else if(track!=null) Control(Icons.Rounded.MoreVert,"С файлом",28) { menu=track.ids[track.index] }
                         }
-                        track?.recording?.let { RecordingBadge(it) }
+                        track?.recording?.let { RecordingBadge(it,animated=ui.look.animations) }
                     }
                 }
             }
@@ -193,7 +172,7 @@ fun Player(sample: Sample, art: Art?, track: Playback?, info: TrackInfo?, select
                     if(track!=null) {
                         Timeline(track)
                         Spacer(Modifier.height(timeGap))
-                        TransportControls(track,ui)
+                        TransportControls(track,requireNotNull(motion))
                     } else {
                         Box(Modifier.fillMaxWidth().height(48.dp),contentAlignment=Alignment.CenterStart) {
                             Box(Modifier.padding(horizontal=10.dp).fillMaxWidth().height(4.dp).background(Color.White.copy(.35f),CircleShape))
@@ -233,16 +212,12 @@ fun Player(sample: Sample, art: Art?, track: Playback?, info: TrackInfo?, select
 }
 
 @Composable
-private fun TransportControls(track: Playback,ui: MusicUi) {
+private fun TransportControls(track: Playback,motion: CoverMotion) {
     val player=track.controller
     Row(Modifier.fillMaxWidth().height(76.dp),Arrangement.SpaceBetween,Alignment.CenterVertically) {
         if(track.station!=null) {
             if(AudioState.waveError!=null) Control(Icons.Rounded.Refresh,"Повторить загрузку Волны") {
                 AudioState.retryWave?.invoke()
-            } else if(track.song?.batch!=null) Control(Icons.Outlined.ThumbDown,"Не нравится в Волне") {
-                AudioState.react?.invoke(track.current.mediaId,false)
-                if(player.hasNextMediaItem()) track.move(true)
-                else ui.mix(track.station!!,track.current.sourceTitle,true)
             } else Spacer(Modifier.width(48.dp))
         }
         else Box(Modifier.size(48.dp),contentAlignment=Alignment.Center) {
@@ -250,17 +225,20 @@ private fun TransportControls(track: Playback,ui: MusicUi) {
             Control(if(track.repeat==Transport.REPEAT_MODE_ONE) Icons.Rounded.RepeatOne else Icons.Rounded.Repeat,
                 "Повтор") { player.repeatMode=(track.repeat+1)%3 }
         }
-        Control(Icons.Rounded.SkipPrevious,"Предыдущий",32) { track.move(false) }
+        Control(Icons.Rounded.SkipPrevious,"Предыдущий",32) {
+            if (player.hasPreviousMediaItem()) motion.skip(track,-1) else player.seekTo(0)
+        }
         Box(Modifier.size(66.dp).clip(CircleShape).background(Color.White.copy(.2f))
             .clickable { track.toggle() },contentAlignment=Alignment.Center) {
             if(track.buffering && track.playing) CircularProgressIndicator(Modifier.size(32.dp),color=Color.White,strokeWidth=2.dp)
             Icon(if(track.playing) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
                 if(track.playing) "Пауза" else "Слушать",Modifier.size(if(track.buffering) 20.dp else 30.dp))
         }
-        Control(Icons.Rounded.SkipNext,"Следующий",32) {
-            if(!player.hasNextMediaItem() && track.station!=null) ui.mix(track.station!!,track.current.sourceTitle,true)
-            else track.move(true)
-        }
+        Control(Icons.Rounded.SkipNext,"Следующий",32,action=when {
+            player.hasNextMediaItem() -> ({ motion.skip(track,1) })
+            track.station!=null -> ({ AudioState.nextWave?.invoke(track.current.mediaId) })
+            else -> null
+        })
         if(track.station!=null) Spacer(Modifier.width(48.dp))
         else Control(Icons.Rounded.Shuffle,"Перемешать",active=track.shuffle) { player.shuffleModeEnabled=!track.shuffle }
     }
@@ -268,32 +246,56 @@ private fun TransportControls(track: Playback,ui: MusicUi) {
 
 @Composable
 @OptIn(ExperimentalMaterial3Api::class)
-private fun Timeline(track: Playback) {
+internal fun Timeline(track: Playback, accent: Color = Color.White, wave: Boolean = false) = key(
+    track.controller, track.uri, track.current.mediaId
+) {
     val player = track.controller
-    var duration by remember(track.uri, track.ids[track.index]) { mutableLongStateOf(0L) }
-    var position by remember(track.uri, track.ids[track.index]) { mutableLongStateOf(0L) }
-    var scrub by remember(track.uri, track.ids[track.index]) { mutableStateOf<Float?>(null) }
-    LaunchedEffect(player, track.uri, track.ids[track.index]) {
-        while (true) {
-            duration = player.duration.takeIf { it > 0 } ?: track.song?.duration ?: 0L
+    val entry = track.current.mediaId
+    fun length() = player.duration.takeIf { it > 0 } ?: track.song?.duration?.coerceAtLeast(0) ?: 0L
+    var duration by remember { mutableLongStateOf(length()) }
+    var position by remember { mutableLongStateOf(player.currentPosition.coerceIn(0, duration)) }
+    var scrub by remember { mutableStateOf<Float?>(null) }
+    DisposableEffect(player) {
+        val listener = object : Transport.Listener {
+            override fun onEvents(player: Transport, events: Transport.Events) {
+                if (player.currentMediaItem?.mediaId != entry) return
+                duration = length()
+                position = player.currentPosition.coerceIn(0, duration)
+            }
+        }
+        player.addListener(listener)
+        onDispose { player.removeListener(listener) }
+    }
+    LaunchedEffect(track.playing) {
+        while (track.playing && player.currentMediaItem?.mediaId == entry) {
             position = player.currentPosition.coerceIn(0, duration)
             delay(300)
         }
     }
     val shown = scrub ?: position.toFloat()
     Slider(value = shown, onValueChange = { scrub = it }, enabled = duration > 0,
-        thumb = { Box(Modifier.size(21.dp).background(Color.White, CircleShape)) },
+        modifier = Modifier.fillMaxWidth().semantics { contentDescription = "Прогресс трека" },
+        thumb = { Box(Modifier.size(if (wave) 18.dp else 21.dp).background(Color.White, CircleShape)) },
         track = { state ->
-            Box(Modifier.fillMaxWidth().height(4.dp).background(Color.White.copy(.32f), CircleShape)) {
+            Box(Modifier.fillMaxWidth().height(if (wave) 6.dp else 4.dp).background(Color.White.copy(.32f), CircleShape)) {
                 Box(Modifier.fillMaxHeight().fillMaxWidth(state.value / state.valueRange.endInclusive)
-                    .background(Color.White, CircleShape))
+                    .background(accent, CircleShape))
             }
         },
         valueRange = 0f..duration.coerceAtLeast(1).toFloat(),
-        onValueChangeFinished = { scrub?.let { position = it.toLong(); player.seekTo(position) }; scrub = null })
+        onValueChangeFinished = {
+            val target = scrub
+            scrub = null
+            if (target != null && duration > 0 && player.currentMediaItem?.mediaId == entry) {
+                position = target.toLong().coerceIn(0, duration)
+                player.seekTo(position)
+            }
+        })
     Row(Modifier.fillMaxWidth().padding(horizontal = 8.dp), Arrangement.SpaceBetween) {
         listOf(shown.toLong(), duration).forEach {
-            Text("%02d:%02d".format(it/60000, it/1000%60), color = Color.White.copy(.68f), fontSize = 12.sp,lineHeight=20.sp)
+            Text("%02d:%02d".format(it/60000, it/1000%60), color = Color.White.copy(if (wave) .92f else .68f),
+                style=if(wave) LocalTextStyle.current.copy(shadow=Shadow(Color.Black,blurRadius=8f)) else LocalTextStyle.current,
+                fontSize = if (wave) 14.sp else 12.sp,lineHeight=20.sp)
         }
     }
 }

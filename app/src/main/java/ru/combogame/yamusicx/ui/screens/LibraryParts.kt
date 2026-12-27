@@ -22,10 +22,14 @@ import androidx.compose.ui.graphics.*
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.semantics.clearAndSetSemantics
+import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.*
 import coil3.compose.AsyncImage
+import coil3.request.ImageRequest
+import coil3.request.crossfade
 import kotlinx.coroutines.*
 import ru.combogame.yamusicx.*
 import ru.combogame.yamusicx.data.yandex.*
@@ -41,8 +45,28 @@ class MusicUi(
     val switchTab: (Int) -> Unit,
     val open: (Sample?) -> Unit
 ) {
-    var detail by library.detail
+    var detail: Section?
+        get() = library.detail.value
+        set(value) {
+            val current = detail
+            if (value == null) library.artistParents.clear()
+            else if (current?.type == "artist" && (current.type != value.type || current.id != value.id)) {
+                library.artistParents.addLast(current)
+            }
+            library.detail.value = value
+        }
+    fun backDetail() { library.detail.value = library.artistParents.removeLastOrNull() }
     var selected by mutableStateOf<Song?>(null)
+    var pendingArtists by mutableStateOf<Song?>(null)
+    fun openArtist(song: Song) {
+        val artist = song.credits.singleOrNull()
+        when {
+            artist != null -> detail = artist
+            song.credits.isEmpty() && song.artistId != null && ',' !in song.artist ->
+                detail = Section("artist",song.artistId,song.artist,"Исполнитель",null)
+            else -> pendingArtists = song
+        }
+    }
     var openOffline by mutableStateOf(false)
     var settings by library.settings
     var query by library.query
@@ -79,6 +103,14 @@ class MusicUi(
         val entry=local.playback?.takeIf { it.song?.id==song.id && it.station!=null }?.current?.mediaId
         library.like(song) { if(entry!=null) AudioState.react?.invoke(entry,true) }
     }
+    fun dislikeWaveEntry(entry: String) {
+        val track = local.playback ?: return
+        if (track.station == null || track.controller.currentMediaItem?.mediaId != entry || track.current.mediaId != entry ||
+            track.song?.batch.isNullOrBlank()) return
+        AudioState.react?.invoke(entry, false)
+        if (track.controller.hasNextMediaItem()) track.move(true)
+        else AudioState.nextWave?.invoke(entry)
+    }
     fun search(text: String) { query = text; tab(1) }
     fun play(songs: List<Song>, index: Int, name: String) {
         if (library.uid == null) signIn() else { library.cancelMix(); local.play(songs,index,name) }
@@ -91,10 +123,21 @@ class MusicUi(
 fun clockText(ms: Long) = "%02d:%02d".format(ms/60000,ms/1000%60)
 
 @Composable
-fun Artwork(url: String?, modifier: Modifier, title: String = "", radius: Dp = 10.dp) {
+fun Artwork(url: String?, modifier: Modifier, title: String = "", radius: Dp = 10.dp, animated: Boolean = true) {
     Box(modifier.clip(RoundedCornerShape(radius)).background(Panel),contentAlignment = Alignment.Center) {
-        Icon(Icons.Rounded.MusicNote,null,tint = Muted)
-        if (!url.isNullOrBlank()) AsyncImage(url,title.ifBlank { null },Modifier.fillMaxSize(),contentScale = ContentScale.Crop)
+        var failed by remember(url) { mutableStateOf(false) }
+        if (url.isNullOrBlank() || failed) {
+            Icon(Icons.Rounded.MusicNote,null,tint = Muted)
+        } else {
+            val context = LocalContext.current
+            val request = remember(context,url,animated) {
+                ImageRequest.Builder(context).data(url)
+                    .crossfade(if (animated && android.animation.ValueAnimator.areAnimatorsEnabled()) 210 else 0)
+                    .build()
+            }
+            AsyncImage(request,title.ifBlank { null },Modifier.fillMaxSize(),contentScale = ContentScale.Crop,
+                onError = { failed = true })
+        }
     }
 }
 
@@ -126,18 +169,31 @@ fun Message(message: String, action: String? = null, retry: () -> Unit = {}) {
 }
 
 @Composable
+internal fun ExplicitBadge() {
+    val ink = Color.White.copy(.76f)
+    Box(Modifier.clearAndSetSemantics { contentDescription = "Ненормативная лексика" }
+        .border(1.dp, ink.copy(alpha = .58f), RoundedCornerShape(5.dp))
+        .defaultMinSize(21.dp, 16.dp).padding(horizontal = 5.dp), contentAlignment = Alignment.Center) {
+        Text("E", fontWeight = FontWeight.Bold, color = ink, fontSize = 10.sp, lineHeight = 14.sp)
+    }
+}
+
+@Composable
 fun SongRow(ui: MusicUi, song: Song, number: Int? = null, play: () -> Unit) {
     val current = ui.local.playback?.song?.id == song.id
     Row(Modifier.fillMaxWidth().combinedClickable(onClick = play,onLongClick = { ui.selected = song })
         .padding(start = 16.dp,end = 1.dp).heightIn(min = 61.dp),verticalAlignment = Alignment.CenterVertically) {
-        Artwork(song.cover,Modifier.size(47.dp),radius = 10.dp)
+        Artwork(song.cover,Modifier.size(47.dp),radius = 10.dp,animated=ui.look.animations)
         if (number != null) Text(number.toString(),Modifier.width(38.dp),fontSize = 14.sp,
             textAlign = androidx.compose.ui.text.style.TextAlign.Center,color = Muted)
         Column(Modifier.weight(1f).padding(start = if (number == null) 13.dp else 0.dp,end = 6.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Text(song.title,Modifier.weight(1f,false),maxLines = 1,overflow = TextOverflow.Ellipsis,fontSize = 15.sp,
                     color = if (current) Green else Color.White)
-                if (song.explicit) Text(" E ",Modifier.padding(start=5.dp).border(1.dp,Muted,RoundedCornerShape(3.dp)),fontSize=9.sp,color=Muted)
+                if (song.explicit) {
+                    Spacer(Modifier.width(5.dp))
+                    ExplicitBadge()
+                }
             }
             Text(song.artist, maxLines = 1,overflow = TextOverflow.Ellipsis,fontSize = 13.sp,color = Muted)
         }
@@ -155,7 +211,7 @@ fun Gallery(sections: List<Section>, ui: MusicUi, circle: Boolean = false) {
     LazyRow(contentPadding = PaddingValues(horizontal = 16.dp),horizontalArrangement = Arrangement.spacedBy(9.dp)) {
         items(sections) { s ->
             Column(Modifier.width(132.dp).clickable { ui.detail = s }) {
-                Artwork(s.cover,Modifier.size(132.dp),radius = if (circle) 66.dp else 12.dp)
+                Artwork(s.cover,Modifier.size(132.dp),radius = if (circle) 66.dp else 12.dp,animated=ui.look.animations)
                 Text(s.name,Modifier.padding(top = 7.dp),fontSize = 14.sp,maxLines = 1,overflow = TextOverflow.Ellipsis)
                 Text(s.by,color = Muted,fontSize = 12.sp,maxLines = 1,overflow = TextOverflow.Ellipsis)
             }
@@ -181,7 +237,10 @@ fun SongMenu(ui: MusicUi, song: Song, close: () -> Unit) {
             Row(Modifier.padding(16.dp),verticalAlignment = Alignment.CenterVertically) {
                 Artwork(song.cover,Modifier.size(46.dp))
                 Column(Modifier.padding(start = 12.dp)) {
-                    Text(song.title,fontWeight = FontWeight.Medium,maxLines = 1)
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text(song.title, Modifier.weight(1f, false), fontWeight = FontWeight.Medium, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        if (song.explicit) { Spacer(Modifier.width(6.dp)); ExplicitBadge() }
+                    }
                     Text(song.artist,color = Muted,maxLines = 1)
                 }
             }
@@ -192,15 +251,18 @@ fun SongMenu(ui: MusicUi, song: Song, close: () -> Unit) {
                 }
             }
             val liked = song.id in lib.likedIds
-            ManualRecording(song,close)
             if (lib.uid != null) {
                 Choice(ui.likeIcon(liked),
                     if (liked) "Убрать из «Мне нравится»" else "Мне нравится") { ui.like(song) }
+                ui.local.playback?.takeIf { it.song?.id == song.id && it.station != null && !it.song?.batch.isNullOrBlank() }
+                    ?.let { track ->
+                        Choice(Icons.Outlined.ThumbDown,"Не нравится в Волне") { ui.dislikeWaveEntry(track.current.mediaId) }
+                    }
                 Choice(Icons.Rounded.Sensors,"Волна по треку") { ui.mix("track:${song.id}",song.title,true) }
                 Choice(Icons.Rounded.SkipNext,"Воспроизвести далее") { ui.local.enqueue(song,true) }
                 Choice(Icons.Rounded.Add,"Добавить в конец очереди") { ui.local.enqueue(song,false) }
             }
-            Choice(Icons.Rounded.Person,"Исполнитель") { ui.search(song.artist.substringBefore(",")) }
+            Choice(Icons.Rounded.Person,"Исполнитель") { ui.openArtist(song) }
             song.album?.let { id ->
                 Choice(Icons.Rounded.Album,"Открыть альбом") { ui.detail = Section("album",id,song.albumName ?: song.title,song.artist,song.cover) }
             }

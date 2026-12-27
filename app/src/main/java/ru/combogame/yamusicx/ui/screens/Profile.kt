@@ -11,7 +11,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.*
 import androidx.compose.material.icons.outlined.*
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
-import androidx.compose.material.icons.automirrored.outlined.QueueMusic
+import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowRight
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -21,12 +21,14 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.*
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.*
+import kotlinx.coroutines.CancellationException
 import ru.combogame.yamusicx.*
 import ru.combogame.yamusicx.data.yandex.*
 import ru.combogame.yamusicx.playback.*
@@ -34,35 +36,21 @@ import ru.combogame.yamusicx.ui.components.*
 import ru.combogame.yamusicx.ui.theme.*
 
 @Composable
-@OptIn(ExperimentalMaterial3Api::class)
-fun Profile(source: PreviewSource, ui: MusicUi, top: Dp, bottom: Dp, signIn: ()->Unit) {
-    val signedIn=ui.library.uid!=null
-    var exit by remember { mutableStateOf(false) }
+fun Profile(ui: MusicUi, top: Dp, bottom: Dp, signIn: ()->Unit) {
+    val uid=ui.library.uid
     val screen=ui.settings
     var filter by rememberSaveable { mutableStateOf("") }
     val menuScroll=rememberScrollState()
     val ime=WindowInsets.ime.getBottom(LocalDensity.current)>0
-    if(exit) AlertDialog(onDismissRequest={ exit=false },title={ Text("Выйти из Яндекс Музыки?") },
-        text={ Text("На этом устройстве завершится сеанс и закроется очередь Яндекс Музыки.") },
-        confirmButton={ TextButton(onClick={
-            exit=false
-            android.webkit.WebStorage.getInstance().deleteAllData()
-            android.webkit.CookieManager.getInstance().removeAllCookies { signIn() }
-        }) { Text("Выйти",color=MaterialTheme.colorScheme.error) } },
-        dismissButton={ TextButton(onClick={ exit=false }) { Text("Отмена") } })
     Column(Modifier.fillMaxSize().padding(top=top).imePadding()) {
         val dense = screen=="Настройки" && remember { derivedStateOf { menuScroll.value>0 } }.value
         Row(Modifier.fillMaxWidth().padding(horizontal=6.dp).heightIn(min=if(dense) 48.dp else 54.dp),
             verticalAlignment=Alignment.CenterVertically) {
             if(screen.isNotEmpty()) Control(Icons.AutoMirrored.Rounded.ArrowBack,"Назад") {
                 ui.settings=if (screen=="Настройки") "" else "Настройки"
-            } else Box(Modifier.padding(horizontal=10.dp).size(46.dp).background(Green.copy(.16f),CircleShape),
-                contentAlignment=Alignment.Center) {
-                Icon(Icons.Outlined.Person,null,Modifier.size(29.dp),tint=Green)
-            }
+            } else Spacer(Modifier.width(12.dp))
             Column(Modifier.weight(1f).semantics(mergeDescendants=true) { heading() }) {
                 Text(screen.ifBlank { "Профиль" },fontSize=if(dense) 20.sp else 21.sp,fontWeight=FontWeight.SemiBold)
-                if(screen.isEmpty()) Text(if(signedIn) "Яндекс ID подключён" else "Без аккаунта",fontSize=13.sp,lineHeight=17.sp,color=Muted)
             }
             if(screen.isEmpty()) Control(Icons.Outlined.Settings,"Настройки") { ui.settings="Настройки" }
         }
@@ -72,25 +60,17 @@ fun Profile(source: PreviewSource, ui: MusicUi, top: Dp, bottom: Dp, signIn: ()-
                 .padding(top=if(screen=="Настройки") 0.dp else 8.dp)) {
                 when(screen) {
                     "" -> {
-                        val library=ui.library
-                        Column(Modifier.fillMaxWidth().padding(horizontal=16.dp,vertical=8.dp)
-                            .clip(RoundedCornerShape(14.dp)).background(Green.copy(.065f))
-                            .border(1.dp,Green.copy(.18f),RoundedCornerShape(14.dp))) {
-                            if(signedIn) {
-                                val count=if(library.ready) "Мне нравится · ${library.likedIds.size}" else "Треки и плейлисты"
-                                Setting(Icons.Outlined.LibraryMusic,"Моя библиотека",count) { ui.tab(3) }
-                            } else Setting(Icons.Rounded.Login,"Войти через Яндекс","Коллекция и персональная волна",signIn)
+                        AccountPanel(uid,signIn) {
+                            android.webkit.WebStorage.getInstance().deleteAllData()
+                            android.webkit.CookieManager.getInstance().removeAllCookies { signIn() }
                         }
-                        if(!signedIn) Setting(Icons.Outlined.LibraryMusic,"Моя библиотека","Файлы на устройстве") { ui.tab(3) }
-                        Setting(Icons.Rounded.Sensors,"Моя волна","Настроения, занятия и жанры") { ui.tab(2) }
+                        Setting(Icons.Outlined.LibraryMusic,"Моя библиотека",
+                            if(uid!=null && ui.library.ready) "Мне нравится · ${ui.library.likedIds.size}"
+                            else if(uid!=null) "Треки и плейлисты" else "Файлы на устройстве") { ui.tab(3) }
                         Setting(Icons.Rounded.History,"Недавнее","История текущего сеанса") {
                             ui.detail=Section("history","","Недавнее","В этом сеансе",null)
                         }
-                        Setting(Icons.Outlined.OfflinePin,"Офлайн","Копии на устройстве и кэш обложек",ui::offlinePage)
-                        Setting(Icons.Rounded.PhoneAndroid,"Локальное воспроизведение","Музыка с этого устройства") { ui.local.choose?.invoke() }
-                        Setting(Icons.Outlined.Settings,"Настройки","Внешний вид, плеер и звук") { ui.settings="Настройки" }
-                        if(signedIn) Setting(Icons.Rounded.Logout,"Выйти на этом устройстве","Яндекс ID") { exit=true }
-                        DemoProfile(source)
+                        Setting(Icons.Rounded.PhoneAndroid,"Локальное воспроизведение","Выбрать файлы на устройстве") { ui.local.choose?.invoke() }
                     }
                     "О приложении" -> Message("Яндекс Музыка X\n${LocalContext.current.packageManager.getPackageInfo(LocalContext.current.packageName,0).versionName}\nKotlin · Media3 · Rust")
                     else -> {
@@ -101,14 +81,14 @@ fun Profile(source: PreviewSource, ui: MusicUi, top: Dp, bottom: Dp, signIn: ()-
                         if(screen=="Настройки" && filter.isBlank()) {
                             listOf(
                                 Triple(Icons.Outlined.Settings,"Общие","Стартовый раздел, автозапуск, очередь и сброс"),
-                                Triple(Icons.Outlined.Palette,"Внешний вид","Цвет, шрифт, масштаб, плюс или сердце"),
-                                Triple(Icons.Outlined.PhoneAndroid,"Нижняя панель","Стиль, размытие, выбор и порядок вкладок"),
-                                Triple(Icons.Rounded.GraphicEq,"Сейчас играет","Динамический фон обложки"),
-                                Triple(Icons.Outlined.MusicNote,"Воспроизведение и звук","Качество, эффекты, кроссфейд и оригиналы"),
-                                Triple(Icons.Outlined.FileDownload,"Офлайн","Загрузки, лимит места и кэш обложек"),
+                                Triple(Icons.Outlined.Palette,"Внешний вид","Шрифт, цвета, анимация и нижняя панель"),
+                                Triple(Icons.Rounded.PlayCircle,"Проигрыватель","Обложка, тексты и управление воспроизведением"),
+                                Triple(Icons.Rounded.GraphicEq,"Звук и качество","Качество, эффекты, кроссфейд и Automix"),
+                                Triple(Icons.Outlined.Headphones,"Без цензуры","FckCensorData, свои файлы и ручная замена"),
+                                Triple(Icons.Outlined.FileDownload,"Хранилище","Загрузки, лимит места и кэш обложек"),
                                 Triple(Icons.Outlined.Info,"О приложении","Яндекс Музыка X")
                             ).forEach { (icon,name,details) ->
-                                Setting(icon,name,details) { if(name=="Офлайн") ui.offlinePage() else ui.settings=name }
+                                Setting(icon,name,details) { ui.settings=name }
                             }
                         } else {
                             Preferences(ui,screen,if(screen=="Настройки") filter else "")
@@ -194,11 +174,11 @@ private fun Preferences(ui:MusicUi,screen:String,filter:String) {
             }
         }
     }
-    block("Внешний вид","анимация волны") {
-        ToggleSetting("Анимация волны",look.animations) { look.animations=it; look.save() }
+    block("Внешний вид","анимация волны обложки плеера") {
+        ToggleSetting("Анимация волны и плеера",look.animations) { look.animations=it; look.save() }
     }
-    block("Нижняя панель","стиль положение плавающая закреплённая") {
-        Header("Стиль")
+    block("Внешний вид","нижняя панель стиль положение плавающая закреплённая") {
+        Header("Стиль нижней панели")
         Row(Modifier.fillMaxWidth().selectableGroup().padding(horizontal=16.dp).height(IntrinsicSize.Min),
             horizontalArrangement=Arrangement.spacedBy(12.dp)) {
             listOf("Плавающая","Закреплённая").forEachIndexed { index,name ->
@@ -221,10 +201,10 @@ private fun Preferences(ui:MusicUi,screen:String,filter:String) {
             }
         }
     }
-    block("Нижняя панель","фон активного элемента выделение подсветка") {
+    block("Внешний вид","нижняя панель фон активного элемента выделение подсветка") {
         ToggleSetting("Фон активного элемента",look.highlight) { look.highlight=it; look.save() }
     }
-    block("Нижняя панель","фон панелей размытие стекло без размытия") {
+    block("Внешний вид","нижняя панель фон панелей размытие стекло без размытия") {
         Header("Фон панелей")
         Row(Modifier.fillMaxWidth().padding(horizontal=16.dp).selectableGroup().height(IntrinsicSize.Min).clip(CircleShape)
             .border(1.dp,Color.White.copy(.2f),CircleShape)) {
@@ -238,23 +218,26 @@ private fun Preferences(ui:MusicUi,screen:String,filter:String) {
             }
         }
     }
-    block("Нижняя панель","порядок вкладок вкладки скрыть показать выбор стартовый раздел сбросить раскладку") {
+    block("Внешний вид","нижняя панель порядок вкладок вкладки скрыть показать сбросить раскладку") {
         TabEditor(look)
     }
-    block("Нижняя панель","кнопка закрытия очереди") {
+    block("Внешний вид","нижняя панель кнопка закрытия очереди") {
         ToggleSetting("Кнопка закрытия очереди",look.stopButton) { look.stopButton=it; look.save() }
     }
-    block("Сейчас играет","цвета обложки динамический фон") {
+    block("Проигрыватель","сейчас играет цвета обложки динамический фон") {
         ToggleSetting("Цвета обложки",look.dynamic) { look.dynamic=it; look.save() }
     }
-    block("Воспроизведение и звук","без цензуры оригиналы папка") {
-        OriginalSettings()
+    block("Без цензуры","FckCensorData автоматическая замена оригиналы папка ручная замена выбрать файл") {
+        OriginalSettings(ui.local.playback?.song)
     }
-    block("Воспроизведение и звук","кроссфейд automix переходы сведение") {
+    block("Проигрыватель","текст песен синхронные строки lyrics lrclib внешние запросы") {
+        LyricsSettings()
+    }
+    block("Звук и качество","кроссфейд automix переходы сведение") {
         if(AudioState.clean && searching) Message("Кроссфейд доступен в режиме «Микс»")
         if(!AudioState.clean) Box(Modifier.padding(16.dp)) { CrossfadeChoice(ui) }
     }
-    block("Воспроизведение и звук","эффекты эквалайзер усиление бас профили") {
+    block("Звук и качество","эффекты эквалайзер усиление бас профили") {
         if (AudioState.clean && searching) Message("Эффекты доступны в режиме «Микс»")
         if (!AudioState.clean) {
             var showEq by rememberSaveable { mutableStateOf(false) }
@@ -265,28 +248,21 @@ private fun Preferences(ui:MusicUi,screen:String,filter:String) {
             }
         }
     }
-    block("Воспроизведение и звук","качество аудио wi-fi wifi мобильная сеть загрузки микс чистый обработка flac") {
+    block("Звук и качество","качество аудио wi-fi wifi мобильная сеть загрузки микс чистый обработка flac") {
         Quality(ui)
     }
-    block("Воспроизведение и звук","опции плеера скорость тон остановить закрыть очередь") {
+    block("Проигрыватель","опции плеера скорость тон остановить закрыть очередь") {
         if (ui.local.playback==null && searching) Message("Опции плеера появятся при воспроизведении")
         if (ui.local.playback!=null) Setting(Icons.Rounded.Tune,"Опции плеера","Скорость, тон и эффекты") {
             ui.showOptions=true; ui.open(null)
         }
         if(ui.local.playback!=null) Setting(Icons.Rounded.Close,"Закрыть очередь","Остановить воспроизведение") { ui.local.playback?.stop() }
     }
-    if(!searching && screen=="Воспроизведение и звук") {
-        Setting(Icons.AutoMirrored.Outlined.QueueMusic,"Очередь и автозапуск",when {
-            !look.keepQueue -> "Очередь не сохраняется"
-            look.autoplay -> "Продолжать воспроизведение при запуске"
-            else -> "Восстанавливать на паузе"
-        }) { ui.settings="Общие" }
+    block("Хранилище","офлайн загрузки файлы кэш кеш обложек лимит места память") {
+        if(!searching) Box(Modifier.padding(horizontal=16.dp)) { StorageCard(ui.offline) }
+        Setting(Icons.Rounded.OfflinePin,"Управление файлами","Открыть офлайн-копии в библиотеке",ui::offlinePage)
     }
-
     if(searching) {
-        block("Офлайн","загрузки файлы кэш кеш обложек лимит места хранилище память") {
-            Setting(Icons.Rounded.OfflinePin,"Управление файлами","Копии, лимит места и кэш обложек",ui::offlinePage)
-        }
         block("О приложении","версия яндекс музыка x") {
             Setting(Icons.Rounded.Info,"Версия приложения","Яндекс Музыка X") { ui.settings="О приложении" }
         }
@@ -365,42 +341,72 @@ fun Quality(ui: MusicUi) {
 }
 
 @Composable
-private fun DemoProfile(source: PreviewSource) {
-    var result by remember { mutableStateOf(source.collection()) }
-    var demo by rememberSaveable { mutableStateOf(false) }
-    var prompt by remember { mutableStateOf(false) }
-    fun refresh() { result=source.collection() }
-    Column(Modifier.fillMaxWidth().padding(horizontal=16.dp),verticalArrangement=Arrangement.spacedBy(9.dp)) {
-        HorizontalDivider()
-        TextButton(onClick = { demo = !demo }) { Text("Для разработчиков") }
-        if (!demo) return@Column
-        Text("Демопрофиль хранится отдельно от Яндекс ID.", color = Muted)
-        when (val state = result) {
-            is CollectionResult.Error -> Text(state.issue.message)
-            is CollectionResult.Tracks -> Text(if (state.items.isEmpty()) Issue.Empty.message
-                else state.items.joinToString("\n") { it.title + " · " + it.artist })
+@OptIn(ExperimentalMaterial3Api::class)
+internal fun AccountPanel(uid:String?,signIn:()->Unit,load:suspend (String)->AccountCard? = MusicApi::accountCard,logout:()->Unit) {
+    var open by rememberSaveable(uid) { mutableStateOf(false) }
+    var exit by remember(uid) { mutableStateOf(false) }
+    var refresh by remember { mutableIntStateOf(0) }
+    var card by remember(uid) { mutableStateOf<AccountCard?>(null) }
+    var loading by remember(uid) { mutableStateOf(uid!=null) }
+    LaunchedEffect(uid,refresh) {
+        if(uid==null) return@LaunchedEffect
+        loading=true
+        try { card=load(uid) }
+        catch(e:CancellationException) { throw e }
+        catch(_:Exception) { card=null }
+        finally { loading=false }
+    }
+    val name=card?.name ?: if(uid==null) "Войти через Яндекс" else "Яндекс ID"
+    val subtitle=when {
+        uid==null -> "Коллекция и персональная волна"
+        loading -> "Загружаем профиль…"
+        card==null -> "Не удалось обновить профиль"
+        card?.plus==true -> "Яндекс Плюс"
+        card?.plus==false -> "Без подписки Плюс"
+        else -> "Нет данных о подписке"
+    }
+    @Composable fun Avatar(side:Dp) {
+        Box(Modifier.size(side).clip(CircleShape).background(Green.copy(.13f)),contentAlignment=Alignment.Center) {
+            Icon(Icons.Outlined.Person,null,Modifier.size(side*.56f),tint=Green)
+            card?.photo?.let { coil3.compose.AsyncImage(it,null,Modifier.fillMaxSize(),contentScale=ContentScale.Crop) }
         }
-        if (!source.signedIn) {
-            Button(onClick = { prompt = true }) { Text("Тестовый вход") }
-        } else {
-            Row {
-                Button(onClick = { source.simulate(null); refresh() }) { Text("Восстановить") }
-                TextButton(onClick = { source.logout(); refresh() }) { Text("Выйти") }
-            }
-            Text("Проверить сценарий", fontSize = 18.sp, fontWeight = FontWeight.SemiBold)
-            Issue.entries.filterNot { it == Issue.SignedOut }.forEach { issue ->
-                Text(issue.message.substringBefore('.'), modifier = Modifier.fillMaxWidth()
-                    .clickable { source.simulate(issue); refresh() }.padding(vertical = 14.dp), color = Muted)
+    }
+    val shape=RoundedCornerShape(22.dp)
+    Row(Modifier.fillMaxWidth().padding(horizontal=16.dp,vertical=8.dp).clip(shape)
+        .background(Brush.linearGradient(listOf(Green.copy(.18f),Panel)))
+        .border(1.dp,Green.copy(.21f),shape)
+        .clickable(role=Role.Button,onClickLabel=if(uid==null) "Войти" else "Открыть профиль Яндекса") {
+            if(uid==null) signIn() else open=true
+        }.padding(16.dp),verticalAlignment=Alignment.CenterVertically) {
+        Avatar(60.dp)
+        Column(Modifier.weight(1f).padding(horizontal=14.dp)) {
+            Text(name,fontSize=20.sp,fontWeight=FontWeight.Bold,maxLines=2,overflow=androidx.compose.ui.text.style.TextOverflow.Ellipsis)
+            Text(subtitle,color=if(card?.plus==true) Green else Muted,fontSize=13.sp,lineHeight=18.sp)
+        }
+        Icon(Icons.AutoMirrored.Rounded.KeyboardArrowRight,null,tint=Muted)
+    }
+    if(open && uid!=null) ModalBottomSheet(onDismissRequest={open=false},containerColor=Panel) {
+        Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(bottom=18.dp),
+            horizontalAlignment=Alignment.CenterHorizontally) {
+            Avatar(92.dp)
+            Text(name,Modifier.padding(horizontal=18.dp,vertical=10.dp),fontSize=24.sp,
+                fontWeight=FontWeight.Bold,textAlign=TextAlign.Center)
+            Text(subtitle,color=if(card?.plus==true) Green else Muted)
+            TextButton(onClick={refresh++},enabled=!loading) { Text("Обновить профиль") }
+            HorizontalDivider(Modifier.padding(horizontal=16.dp))
+            Setting(Icons.Rounded.Logout,"Выйти на этом устройстве","Яндекс ID") {
+                open=false
+                exit=true
             }
         }
     }
-    if (prompt) {
-        fun finish(ok: Boolean) { source.completeLogin(ok); refresh(); prompt = false }
-        AlertDialog(onDismissRequest = { finish(false) }, title = { Text("Открыть демопрофиль?") },
-            text = { Text("Состояние сохранится только на этом устройстве.") },
-            confirmButton = { TextButton(onClick = { finish(true) }) { Text("Войти") } },
-            dismissButton = { TextButton(onClick = { finish(false) }) { Text("Отмена") } })
-    }
+    if(exit) AlertDialog(onDismissRequest={ exit=false },title={ Text("Выйти из Яндекс Музыки?") },
+        text={ Text("На этом устройстве завершится сеанс и закроется очередь Яндекс Музыки.") },
+        confirmButton={ TextButton(onClick={
+            exit=false
+            logout()
+        }) { Text("Выйти",color=MaterialTheme.colorScheme.error) } },
+        dismissButton={ TextButton(onClick={ exit=false }) { Text("Отмена") } })
 }
 
 @Composable
@@ -414,7 +420,7 @@ private fun Options(labels: List<String>, index: Int, choose: (Int) -> Unit) {
 @Composable
 private fun TabEditor(look: Appearance) {
     Header("Порядок вкладок")
-    Text("Выберите вкладку для запуска. Потяните за ручку, чтобы изменить порядок.",
+    Text("Перетащите вкладку за ручку или используйте стрелки.",
         Modifier.padding(horizontal=16.dp,vertical=4.dp),fontSize=14.sp,lineHeight=19.sp,color=Muted)
     val tabs=look.tabs
     val heights=remember { mutableMapOf<Int,Int>() }
@@ -438,16 +444,8 @@ private fun TabEditor(look: Appearance) {
                 .background(if(dragging) Panel else Color.Transparent)
                 .padding(start=12.dp,end=4.dp).heightIn(min=64.dp),
                 verticalAlignment=Alignment.CenterVertically) {
-                Row(Modifier.weight(1f).heightIn(min=48.dp)
-                    .selectable(look.start==id,enabled=index>=0,role=Role.RadioButton) {
-                        look.start=id
-                        look.save()
-                    }.semantics { contentDescription="Открывать при запуске · $label" },
-                    verticalAlignment=Alignment.CenterVertically) {
-                    RadioButton(look.start==id,onClick=null,enabled=index>=0)
-                    Text(label,Modifier.padding(start=9.dp),fontSize=15.sp,lineHeight=20.sp,
-                        color=if(index<0) Muted else Color.White)
-                }
+                Text(label,Modifier.weight(1f).padding(start=4.dp),fontSize=15.sp,lineHeight=20.sp,
+                    color=if(index<0) Muted else Color.White)
                 if(index>0) Control(Icons.Rounded.ArrowUpward,"$label выше",21) { move(-1) }
                 if(index>=0 && index<tabs.lastIndex) Control(Icons.Rounded.ArrowDownward,"$label ниже",21) { move(1) }
                 IconToggleButton(checked=index>=0,enabled=id!=4,onCheckedChange={ checked ->
@@ -492,8 +490,8 @@ private fun TabEditor(look: Appearance) {
             }
         }
     }
-    TextButton(onClick={ look.tabs=original; look.start=original.first(); look.save() },
-        modifier=Modifier.padding(start=8.dp),enabled=tabs!=original || look.start!=original.first()) {
+    TextButton(onClick={ look.tabs=original; look.save() },
+        modifier=Modifier.padding(start=8.dp),enabled=tabs!=original) {
         Text("Сбросить порядок и видимость вкладок")
     }
 }

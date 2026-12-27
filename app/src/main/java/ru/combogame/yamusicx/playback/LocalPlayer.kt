@@ -53,7 +53,7 @@ data class Playback(
 
     fun move(forward: Boolean) = with(controller) {
         if (forward) {
-            if (hasNextMediaItem()) seekToNextMediaItem() else if (count > 1 && station == null) seekToDefaultPosition(0)
+            if (hasNextMediaItem()) seekToNextMediaItem()
         } else if (hasPreviousMediaItem()) seekToPreviousMediaItem() else seekTo(0)
         if (playbackState == Player.STATE_IDLE) prepare()
     }
@@ -111,6 +111,7 @@ class LocalPlayer {
 
     fun update(player: MediaController) {
         controller = player
+        if (playback?.uri != player.currentMediaItem?.requestMetadata?.mediaUri) info = null
         playback = player.currentMediaItem?.let {
             val items = List(player.mediaItemCount) { i -> player.getMediaItemAt(i) }
             Playback(player, it.requestMetadata.mediaUri, it.mediaMetadata.title?.toString() ?: "Аудиофайл",
@@ -217,16 +218,19 @@ fun rememberLocalPlayer(): LocalPlayer {
         if (song != null) {
             local.info = TrackInfo(song.title,song.artist,null)
             if (song.cover != null) {
-                val art = withContext(Dispatchers.IO) {
-                    val request = ImageRequest.Builder(context).data(song.cover.replace("400x400","1000x1000"))
-                        .size(1024).allowHardware(false).build()
-                    val image = context.imageLoader.execute(request).image ?: context.imageLoader
-                        .execute(request.newBuilder().data(song.cover).build()).image
-                    image?.let { ru.combogame.yamusicx.ui.components.Art(it.toBitmap()) }
-                }
+                val art = loadArtwork(context, song.cover, preview = false)
                 local.info = TrackInfo(song.title,song.artist,art)
             }
         } else if (uri != null) local.info = withContext(Dispatchers.IO) { readInfo(context,uri) }
     }
     return local
+}
+
+internal suspend fun loadArtwork(context: Context, url: String, preview: Boolean) = withContext(Dispatchers.IO) {
+    val data = if (preview) url else url.replace("400x400","1000x1000")
+    val request = ImageRequest.Builder(context).data(data)
+        .size(if (preview) 400 else 1024).allowHardware(false).build()
+    val image = context.imageLoader.execute(request).image ?: if (data != url)
+        context.imageLoader.execute(request.newBuilder().data(url).build()).image else null
+    image?.let { ru.combogame.yamusicx.ui.components.Art(it.toBitmap()) }
 }

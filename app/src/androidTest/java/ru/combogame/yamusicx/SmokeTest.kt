@@ -26,40 +26,40 @@ class SmokeTest {
     }
 
     @Test fun waveLaunchAndMoodPreview() {
+        fun selectStation(title: String) {
+            // The page scrolls back to the wave after each choice. Bring the grid
+            // above the floating navigation bar before tapping a station.
+            ui.onNode(hasScrollToIndexAction()).performScrollToKey("filters")
+            ui.onNodeWithText(title).assertIsDisplayed().performClick()
+            ui.onNode(hasText(title) and isSelected()).assertIsDisplayed()
+            ui.onNodeWithContentDescription("Сбросить настройку").assertIsDisplayed()
+        }
         ui.onNodeWithText("Слушать").performClick()
         ui.onNodeWithContentDescription("Моя волна").assertIsSelected()
-        ui.onNodeWithText("Энергично").performScrollTo().performClick()
-        ui.onNode(hasText("Энергично") and isSelected()).assertIsDisplayed()
-        ui.onNodeWithText("Спокойно").performClick()
-        ui.onNode(hasText("Спокойно") and isSelected()).assertIsDisplayed()
+        selectStation("Энергично")
+        selectStation("Спокойно")
         ui.onNodeWithText("Занятия").performClick()
-        ui.onNodeWithText("Тренировка").performScrollTo().performClick()
-        ui.onNode(hasText("Тренировка") and isSelected()).assertExists()
+        selectStation("Тренировка")
         ui.onNodeWithText("Жанры").performClick()
-        ui.onNodeWithText("Рок").performScrollTo().performClick()
-        ui.onNode(hasText("Рок") and isSelected()).assertExists()
+        selectStation("Рок")
         ui.onNodeWithContentDescription("Главная").performClick()
         ui.onNodeWithText("Моя волна").assertIsDisplayed()
     }
 
-    @Test fun demoSession() {
+    @Test fun guestProfileHasRealAccountEntryAndSettings() {
         ui.onNodeWithContentDescription("Профиль").performClick()
         ui.onNodeWithText("Тестовый вход").assertDoesNotExist()
-        ui.onNodeWithText("Для разработчиков").performScrollTo().performClick()
-        if (ui.onAllNodesWithText("Выйти").fetchSemanticsNodes().isNotEmpty()) {
-            ui.onNodeWithText("Выйти").performScrollTo().performClick()
-        }
-        ui.onNodeWithText("Тестовый вход").performScrollTo().performClick()
-        ui.onNodeWithText("Отмена").performClick()
-        ui.onNodeWithText("Тестовый вход").performScrollTo().performClick()
-        ui.onNodeWithText("Войти").performClick()
-        ui.activityRule.scenario.recreate()
-        ui.onNodeWithText("Выйти").performScrollTo().performClick()
-        ui.onNodeWithText("Тестовый вход").performScrollTo().assertIsDisplayed()
+        ui.onNodeWithText("Для разработчиков").assertDoesNotExist()
+        ui.onNodeWithText("Войти через Яндекс").assertHasClickAction()
+        ui.onNodeWithContentDescription("Настройки").performClick()
+        listOf("Общие","Внешний вид","Проигрыватель","Звук и качество","Без цензуры","Хранилище","О приложении")
+            .forEach { ui.onNodeWithText(it).performScrollTo().assertIsDisplayed() }
     }
 
     @Test fun waveIsFirst() {
         ui.onNodeWithText("Моя волна").assertIsDisplayed()
+        ui.onNodeWithContentDescription("Настроить волну").assertDoesNotExist()
+        ui.onNodeWithText("Настроение").assertDoesNotExist()
         ui.onNodeWithText("Выбрать файлы").assertDoesNotExist()
         ui.onNodeWithText("Обзор").performClick()
         ui.onNodeWithText("Популярное в Яндекс Музыке").assertIsDisplayed()
@@ -73,7 +73,7 @@ class SmokeTest {
         val field=ui.onNode(hasSetTextAction())
         field.performTextInput("масштаб")
         ui.onNodeWithContentDescription("Масштаб текста").assertExists()
-        ui.onNodeWithText("Анимация волны").assertDoesNotExist()
+        ui.onNodeWithText("Анимация волны и плеера").assertDoesNotExist()
         field.performTextReplacement("автозапуск")
         val keep=ui.onNodeWithText("Сохранять очередь")
         keep.assertIsOn().performClick()
@@ -89,7 +89,7 @@ class SmokeTest {
     @Test fun tabsAndFontsSurviveRecreation() {
         ui.onNodeWithContentDescription("Профиль").performClick()
         ui.onNodeWithContentDescription("Настройки").performClick()
-        ui.onNodeWithText("Нижняя панель").performScrollTo().performClick()
+        ui.onNodeWithText("Внешний вид").performScrollTo().performClick()
         if(ui.onAllNodesWithContentDescription("Главная").fetchSemanticsNodes().isNotEmpty())
             ui.onNodeWithContentDescription("Вкладка Главная").performScrollTo().performClick()
         ui.onNodeWithContentDescription("Главная").assertDoesNotExist()
@@ -113,12 +113,12 @@ class SmokeTest {
     @Test fun settingsKeepTabsAndAllowReturning() {
         ui.onNodeWithContentDescription("Профиль").performClick()
         ui.onNodeWithContentDescription("Настройки").performClick()
-        ui.onNodeWithText("Нижняя панель").performClick()
-        ui.onNodeWithText("Плавающая").assertIsDisplayed()
-        ui.onNodeWithText("Закреплённая").performClick()
-        ui.onNodeWithText("Плавающая").performClick()
-        ui.onNodeWithText("Стекло").performClick()
-        ui.onNodeWithText("Размытие").performClick()
+        ui.onNodeWithText("Внешний вид").performClick()
+        ui.onNodeWithText("Плавающая").performScrollTo().assertIsDisplayed()
+        ui.onNodeWithText("Закреплённая").performScrollTo().performClick()
+        ui.onNodeWithText("Плавающая").performScrollTo().performClick()
+        ui.onNodeWithText("Стекло").performScrollTo().performClick()
+        ui.onNodeWithText("Размытие").performScrollTo().performClick()
         ui.onNodeWithContentDescription("Главная").performClick()
         ui.onNodeWithText("Моя волна").assertIsDisplayed()
     }
@@ -127,15 +127,14 @@ class SmokeTest {
         val prefs = ui.activity.getSharedPreferences("originals",0)
         ui.onNodeWithContentDescription("Профиль").performClick()
         ui.onNodeWithContentDescription("Настройки").performClick()
-        ui.onNodeWithText("Воспроизведение и звук").performClick()
+        ui.onNodeWithText("Без цензуры").performScrollTo().performClick()
         ui.onNodeWithText("Выбрать папку оригиналов").assertIsDisplayed()
-        ui.onNode(isToggleable()).assertIsOn()
-        ui.onNodeWithText("Без цензуры").performClick()
+        val originals = ui.onNode(hasText("Без цензуры") and isToggleable())
+        originals.assertIsOn().performClick()
         ui.onNodeWithContentDescription("Назад").performClick()
-        ui.onNodeWithText("Воспроизведение и звук").performClick()
-        ui.onNode(isToggleable()).assertIsOff()
-        ui.onNodeWithText("Без цензуры").performClick()
-        ui.onNode(isToggleable()).assertIsOn()
+        ui.onNodeWithText("Без цензуры").performScrollTo().performClick()
+        originals.assertIsOff().performClick()
+        originals.assertIsOn()
         assertTrue(prefs.getBoolean("enabled",false))
     }
 
