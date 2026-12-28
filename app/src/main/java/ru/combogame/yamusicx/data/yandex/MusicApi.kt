@@ -11,6 +11,7 @@ import kotlin.coroutines.resume
 import org.json.*
 import java.io.IOException
 import java.util.concurrent.TimeUnit
+import kotlin.math.max
 
 class MusicFailure(val reason: String) : IOException(reason)
 
@@ -23,7 +24,7 @@ internal fun accountCard(status: JSONObject, uid: String): AccountCard? {
     val avatar = (account.opt("avatarHash") as? String)
         ?.takeIf { it.matches(Regex("[a-zA-Z0-9_-]+(?:/[a-zA-Z0-9_-]+)?")) }
         ?.let { "https://avatars.yandex.net/get-yapic/$it/islands-200" }
-    return AccountCard(name,avatar,status.optJSONObject("plus")?.opt("hasPlus") as? Boolean)
+    return AccountCard(name,avatar,status.optJSONObject("plus")?.opt("hasPlus") as? Boolean ?: PlusUnlocker.hasPlus)
 }
 
 object MusicApi {
@@ -91,6 +92,7 @@ object MusicApi {
 
     suspend fun search(query: String, page: Int = 0) = searchResult(asyncGet("search",mapOf(
         "text" to query,"page" to "$page","type" to "all","nocorrect" to "false")))
+        .let { it.copy(tracks = cleanCovers(it.tracks)) }
     fun similar(id: String) = songs(get("tracks/$id/similar").optJSONArray("similarTracks"))
     fun tracks(ids: List<String>): List<Song> {
         if (ids.isEmpty()) return emptyList()
@@ -143,7 +145,7 @@ object MusicApi {
         if (queue.isNotEmpty()) params["queue"] = queue.takeLast(20).joinToString(",")
         val page=asyncGet("rotor/station/$station/tracks",params)
         val batch=page.optString("batchId").takeIf { it.isNotBlank() && it!="null" }
-        return songs(page.optJSONArray("sequence")).map { it.copy(batch=batch) }
+        return cleanCovers(songs(page.optJSONArray("sequence")).map { it.copy(batch=batch) })
     }
 
     internal fun feedback(event: WaveEvent) {
@@ -152,14 +154,86 @@ object MusicApi {
         request("rotor/station/${event.station}/feedback",mapOf("batch-id" to event.batch),body)
     }
 
-    suspend fun lyrics(id: String) = asyncGet("tracks/$id/supplement",emptyMap()).optJSONObject("lyrics")
-        ?.takeUnless { it.isNull("fullLyrics") }?.optString("fullLyrics")?.takeIf { it.isNotBlank() }
+    /** Lyrics через подписанный эндпоинт Android-клиента; fallback — supplement. */
+    suspend fun lyrics(id: String) = lyricsSigned(id) ?: asyncGet("tracks/$id/supplement",emptyMap())
+        .optJSONObject("lyrics")?.takeUnless { it.isNull("fullLyrics") }?.optString("fullLyrics")?.takeIf { it.isNotBlank() }
+
+    private fun lyricsSigned(id: String): String? = try {
+        val ts = System.currentTimeMillis().toString()
+        val url = "https://lyrics.yandex.net/lyrics".toHttpUrl().newBuilder()
+            .addQueryParameter("trackId", id).addQueryParameter("timestamp", ts)
+            .addQueryParameter("format", "lrc")
+            .addQueryParameter("sign", PlusUnlocker.lyricsSign(id, ts)).build()
+        http.newCall(Request.Builder().url(url)
+            .header("X-Yandex-Music-Client", PlusUnlocker.ANDROID_CLIENT)
+            .apply { CookieManager.getInstance().getCookie(url.toString())?.let { header("Cookie", it) } }
+            .build()).execute().use { r ->
+            if (!r.isSuccessful) null else r.body.string().takeIf { it.isNotBlank() }
+        }
+    } catch (e: Exception) { null }
+
+    /** Обход рекламных обложек: cleanUri(realId) для треков с realId. */
+    internal suspend fun cleanCovers(tracks: List<Song>): List<Song> {
+        val realIds = tracks.mapNotNull { it.realId?.nativeTrackId() }.filterNotNull().distinct()
+        if (realIds.isEmpty()) return tracks
+        val byId = try {
+            val url = base.toHttpUrl().newBuilder().addPathSegments("tracks/${realIds.joinToString(",")}")
+                .addQueryParameter("withCoverUri", "1").build()
+            val json = JSONObject(http.newCall(Request.Builder().url(url)
+                .header("Accept", "application/json")
+                .apply { CookieManager.getInstance().getCookie(url.toString())?.let { header("Cookie", it) } }
+                .build()).execute().use { it.body.string() })
+            val data = json.optJSONObject("data") ?: json
+            val arr = data.optJSONArray("tracks") ?: JSONArray()
+            arr.objects().associate {
+                it.optString("id").substringBefore(':') to
+                    (it.optJSONObject("cover")?.optString("uri") ?: it.optString("coverUri"))
+            }
+        } catch (e: Exception) { return tracks }
+        return tracks.map { s ->
+            val rid = s.realId?.nativeTrackId() ?: return@map s
+            artworkUrl(byId[rid] ?: return@map s)?.let { s.copy(cover = it) } ?: s
+        }
+    }
 
     internal fun resolve(id: String, quality: QualityMode): Stream {
         if (!id.matches(Regex("[0-9]{1,20}"))) throw MusicFailure("Некорректный трек")
-        val options = request("tracks/$id/download-info", mapOf("direct" to "true")) as JSONArray
+        // get-file-info с подписью Plus-клиента: полный список Codec без «превью»-фильтра
+        val options = try { fileInfo(id, quality) } catch (e: Exception) {
+            request("tracks/$id/download-info", mapOf("direct" to "true")) as JSONArray
+        }
         return streamChoice(options, quality) ?: throw MusicFailure(
             if (options.objects().any { it.optBoolean("preview") }) "Доступен только фрагмент. Проверьте вход и подписку"
             else "Нет доступного потока для этой записи")
+    }
+
+    /** GET /get-file-info?...&sign=... как Android-клиент; до 5 ретраев при чужом trackId. */
+    private fun fileInfo(id: String, quality: QualityMode): JSONArray {
+        var last: JSONArray? = null
+        for (attempt in 1..5) {
+            val ts = System.currentTimeMillis().toString()
+            val sign = PlusUnlocker.fileInfoSign(ts, id, PlusUnlocker.qualityOf(quality))
+            val url = base.toHttpUrl().newBuilder().addPathSegments("get-file-info").apply {
+                addQueryParameter("ts", ts); addQueryParameter("trackId", id)
+                addQueryParameter("quality", PlusUnlocker.qualityOf(quality))
+                addQueryParameter("codecs", PlusUnlocker.CODECS.joinToString(","))
+                addQueryParameter("transports", "encraw"); addQueryParameter("sign", sign)
+            }.build()
+            val call = http.newCall(Request.Builder().url(url)
+                .header("Accept", "application/json")
+                .header("X-Yandex-Music-Client", PlusUnlocker.ANDROID_CLIENT)
+                .apply { CookieManager.getInstance().getCookie(url.toString())?.let { header("Cookie", it) } }
+                .build())
+            val json = call.execute().use { r -> JSONObject(r.body.string()) }
+            val data = json.optJSONObject("data") ?: json
+            val entries = data.optJSONArray("downloadInfo") ?: data.optJSONArray("download-info")
+                ?: data.optJSONArray("result")
+            if (entries == null) throw MusicFailure("get-file-info не вернул поток")
+            last = entries
+            // Рекламная карточка чужого трека — повторяем.
+            val owner = entries.objects().firstOrNull()?.optLong("trackId")?.toString()
+            if (owner == id || attempt == 5) break
+        }
+        return last ?: throw MusicFailure("get-file-info пуст")
     }
 }
