@@ -14,8 +14,8 @@ android {
         minSdk = api
         ndk { abiFilters += setOf("arm64-v8a", "armeabi-v7a", "x86_64") }
         targetSdk = 36
-        versionCode = 20
-        versionName = "0.11.5"
+        versionCode = 22
+        versionName = "0.11.7"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
     buildTypes { debug { applicationIdSuffix = ".debug" } }
