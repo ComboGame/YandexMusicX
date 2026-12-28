@@ -3,10 +3,9 @@ package ru.combogame.yamusicx.ui.screens
 import ru.combogame.yamusicx.data.yandex.MusicApi
 import android.webkit.*
 import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.rounded.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.*
@@ -30,7 +29,7 @@ internal fun yandexHost(host: String?) = host != null &&
 @Composable
 internal fun StartupMark(skip: (() -> Unit)? = null) {
     Box(Modifier.fillMaxSize().background(Color(0xff09090a)), contentAlignment = Alignment.Center) {
-        androidx.compose.foundation.Image(painterResource(R.drawable.ic_launcher), null, Modifier.size(108.dp))
+        Image(painterResource(R.drawable.ymx_mark), null, Modifier.size(108.dp))
         if (skip != null) {
             var slow by remember { mutableStateOf(false) }
             LaunchedEffect(Unit) { kotlinx.coroutines.delay(750); slow = true }
@@ -72,13 +71,13 @@ fun SignIn(enter: (String?) -> Unit) {
                 return@Box
             }
             Column(Modifier.fillMaxSize().background(Brush.verticalGradient(
-                listOf(Color(0xff171419), Color.Black, Color.Black)
+                listOf(Color(0xff0a1c16), Color.Black, Color.Black)
             )).safeDrawingPadding().padding(28.dp), horizontalAlignment = Alignment.CenterHorizontally) {
                 Spacer(Modifier.weight(1f))
                 Box(Modifier.size(176.dp).background(Brush.radialGradient(
-                    listOf(Color(0x55ffb000), Color.Transparent)
+                    listOf(Color(0x401bd96a), Color.Transparent)
                 )), contentAlignment = Alignment.Center) {
-                    Icon(Icons.Rounded.GraphicEq, null, Modifier.size(108.dp), tint = Color(0xffffcc00))
+                    Image(painterResource(R.drawable.ymx_mark), null, Modifier.size(124.dp))
                 }
                 Text("Яндекс Музыка X", fontSize = 29.sp, fontWeight = FontWeight.Bold)
                 Spacer(Modifier.height(12.dp))
@@ -88,7 +87,7 @@ fun SignIn(enter: (String?) -> Unit) {
                 }, color = Muted, textAlign = androidx.compose.ui.text.style.TextAlign.Center)
                 Spacer(Modifier.weight(1.3f))
                 Button(onClick = { login = true }, modifier = Modifier.fillMaxWidth().heightIn(min = 56.dp),
-                    colors = ButtonDefaults.buttonColors(containerColor = Color(0xffffcc00), contentColor = Color.Black)) {
+                    colors = ButtonDefaults.buttonColors(containerColor = Green, contentColor = Color.Black)) {
                     Text("Войти с Яндекс ID", color = Color.Black, fontSize = 17.sp, fontWeight = FontWeight.SemiBold)
                 }
                 Spacer(Modifier.height(8.dp))

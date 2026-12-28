@@ -8,6 +8,9 @@ VKX.html
 *.jpeg
 *.png
 *.webp
+!app/src/main/res/drawable-nodpi/ymx_mark.webp
+!/.github/assets/*.webp
+!/.github/assets/*.png
 *.jks
 *.keystore
 *.pem
