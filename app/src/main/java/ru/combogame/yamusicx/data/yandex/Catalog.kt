@@ -136,16 +136,44 @@ internal data class StreamOffer(
 
 internal class Stream(val url: String, val codec: String, val offer: StreamOffer)
 private class Candidate(val url: String, val bitrate: Int, val codec: String)
+internal fun JSONObject.isFlac() = optString("codec").trim().lowercase() in
+    setOf("flac","flac-mp4","audio/flac","audio/x-flac")
+
+internal fun streamEntries(result: Any, id: String): JSONArray {
+    val accepted=JSONArray()
+    fun collect(value: Any?, depth: Int) {
+        if(depth>4) return
+        when(value) {
+            is JSONArray -> value.objects().forEach { collect(it,depth+1) }
+            is JSONObject -> {
+                if(value.has("trackId") && value.optString("trackId")!=id) return
+                if(value.has("codec")) accepted.put(value)
+                else if(!value.optBoolean("preview") && !value.protectedAudio()) {
+                    for(key in listOf("downloadInfo","download-info","result","data")) collect(value.opt(key),depth+1)
+                }
+            }
+        }
+    }
+    collect(result,0)
+    return accepted
+}
+
+private fun JSONObject.protectedAudio() =
+    listOf("encrypted","drm").any { has(it) && optBoolean(it,true) } ||
+    !isNull("key") || optString("transport").lowercase().startsWith("enc")
+
 internal fun streamChoice(options: JSONArray, limit: Int) =
     streamChoice(options, if(limit<=128) QualityMode.SAVE else QualityMode.AUTO)
 
 internal fun streamChoice(options: JSONArray, mode: QualityMode): Stream? {
     val entries = options.objects()
     val choices = entries.mapNotNull {
-        val codec=it.optString("codec").trim().uppercase()
+        val codec=if(it.isFlac()) "FLAC" else it.optString("codec").trim().uppercase()
         if (it.optBoolean("preview",true) || !it.optBoolean("direct") || codec !in setOf("MP3","AAC","FLAC") ||
-            it.optBoolean("encrypted") || it.optBoolean("drm")) return@mapNotNull null
-        val link = it.optString("downloadInfoUrl").toHttpUrlOrNull() ?: return@mapNotNull null
+            it.protectedAudio()) return@mapNotNull null
+        val link = it.optString("downloadInfoUrl").ifBlank { it.optString("url") }.ifBlank {
+            it.optJSONArray("urls")?.optString(0).orEmpty()
+        }.toHttpUrlOrNull() ?: return@mapNotNull null
         if (!link.isHttps || link.port != 443 || link.username.isNotEmpty() || link.password.isNotEmpty() ||
             listOf("strm.yandex.net","strm.yandex.ru","storage.yandex.net","storage.yandexcloud.net")
                 .none { allowed -> link.host == allowed || link.host.endsWith(".$allowed") }) return@mapNotNull null
@@ -161,9 +189,9 @@ internal fun streamChoice(options: JSONArray, mode: QualityMode): Stream? {
         QualityMode.AUTO, QualityMode.FLAC -> {
             val reason = when {
                 best.codec == "FLAC" -> null
-                entries.any { it.optString("codec").trim().equals("flac", ignoreCase = true) } ->
+                entries.any { it.isFlac() } ->
                     "FLAC указан, но для этой записи нет доступного прямого потока FLAC."
-                else -> "Яндекс не предложил FLAC для этой записи в текущем сеансе."
+                else -> "Среди доступных потоков нет FLAC. Играет ${best.codec}."
             }
             select(best, reason)
         }

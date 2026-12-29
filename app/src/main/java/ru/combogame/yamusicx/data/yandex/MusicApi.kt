@@ -24,7 +24,7 @@ internal fun accountCard(status: JSONObject, uid: String): AccountCard? {
     val avatar = (account.opt("avatarHash") as? String)
         ?.takeIf { it.matches(Regex("[a-zA-Z0-9_-]+(?:/[a-zA-Z0-9_-]+)?")) }
         ?.let { "https://avatars.yandex.net/get-yapic/$it/islands-200" }
-    return AccountCard(name,avatar,status.optJSONObject("plus")?.opt("hasPlus") as? Boolean ?: PlusUnlocker.hasPlus)
+    return AccountCard(name,avatar,status.optJSONObject("plus")?.opt("hasPlus") as? Boolean)
 }
 
 object MusicApi {
@@ -196,44 +196,35 @@ object MusicApi {
         }
     }
 
-    internal fun resolve(id: String, quality: QualityMode): Stream {
+    private fun direct(id: String, quality: QualityMode): JSONArray {
         if (!id.matches(Regex("[0-9]{1,20}"))) throw MusicFailure("Некорректный трек")
-        // get-file-info с подписью Plus-клиента: полный список Codec без «превью»-фильтра
-        val options = try { fileInfo(id, quality) } catch (e: Exception) {
-            request("tracks/$id/download-info", mapOf("direct" to "true")) as JSONArray
+        val params = mutableMapOf("direct" to "true")
+        if (quality == QualityMode.AUTO || quality == QualityMode.FLAC) {
+            params["quality"] = "lossless"
         }
-        return streamChoice(options, quality) ?: throw MusicFailure(
+        // Only use the current account's authorized, full direct streams. The server
+        // can ignore the preference. Determine the actual format from the decoded track.
+        val result = request("tracks/$id/download-info",params)
+        return streamEntries(result,id)
+    }
+
+    internal fun resolve(id: String, quality: QualityMode): Stream {
+        val options = direct(id,quality)
+        return streamChoice(options,quality) ?: throw MusicFailure(
             if (options.objects().any { it.optBoolean("preview") }) "Доступен только фрагмент. Проверьте вход и подписку"
             else "Нет доступного потока для этой записи")
     }
 
-    /** GET /get-file-info?...&sign=... как Android-клиент; до 5 ретраев при чужом trackId. */
-    private fun fileInfo(id: String, quality: QualityMode): JSONArray {
-        var last: JSONArray? = null
-        for (attempt in 1..5) {
-            val ts = System.currentTimeMillis().toString()
-            val sign = PlusUnlocker.fileInfoSign(ts, id, PlusUnlocker.qualityOf(quality))
-            val url = base.toHttpUrl().newBuilder().addPathSegments("get-file-info").apply {
-                addQueryParameter("ts", ts); addQueryParameter("trackId", id)
-                addQueryParameter("quality", PlusUnlocker.qualityOf(quality))
-                addQueryParameter("codecs", PlusUnlocker.CODECS.joinToString(","))
-                addQueryParameter("transports", "encraw"); addQueryParameter("sign", sign)
-            }.build()
-            val call = http.newCall(Request.Builder().url(url)
-                .header("Accept", "application/json")
-                .header("X-Yandex-Music-Client", PlusUnlocker.ANDROID_CLIENT)
-                .apply { CookieManager.getInstance().getCookie(url.toString())?.let { header("Cookie", it) } }
-                .build())
-            val json = call.execute().use { r -> JSONObject(r.body.string()) }
-            val data = json.optJSONObject("data") ?: json
-            val entries = data.optJSONArray("downloadInfo") ?: data.optJSONArray("download-info")
-                ?: data.optJSONArray("result")
-            if (entries == null) throw MusicFailure("get-file-info не вернул поток")
-            last = entries
-            // Рекламная карточка чужого трека — повторяем.
-            val owner = entries.objects().firstOrNull()?.optLong("trackId")?.toString()
-            if (owner == id || attempt == 5) break
-        }
-        return last ?: throw MusicFailure("get-file-info пуст")
+    internal suspend fun download(id: String, quality: QualityMode, save: suspend (java.io.InputStream,String)->Unit) {
+        val options = JSONArray()
+        direct(id,quality).objects().filter { it.optBoolean("downloadAllowed") }.forEach { options.put(it) }
+        val selected=streamChoice(options,quality) ?: throw MusicFailure("Яндекс не разрешил загрузку этой записи")
+        http.newBuilder().callTimeout(3,TimeUnit.MINUTES).build()
+            .newCall(Request.Builder().url(selected.url).build()).execute().use { r ->
+                if(r.code!=200 || r.body.contentType()?.type !in setOf("audio","application") ||
+                    (r.body.contentType()?.type=="application" && r.body.contentType()?.subtype!="octet-stream"))
+                    throw MusicFailure("Не удалось загрузить аудиофайл")
+                save(r.body.byteStream(),selected.codec)
+            }
     }
 }

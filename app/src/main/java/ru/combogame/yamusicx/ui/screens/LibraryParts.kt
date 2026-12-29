@@ -258,6 +258,10 @@ fun SongMenu(ui: MusicUi, song: Song, close: () -> Unit) {
                     ?.let { track ->
                         Choice(Icons.Outlined.ThumbDown,"Не нравится в Волне") { ui.dislikeWaveEntry(track.current.mediaId) }
                     }
+                if(!ui.offline.busy) Choice(Icons.Rounded.Download,"Сохранить офлайн · ${AudioState.downloads.label}") {
+                    ui.offline.download(song)
+                    ui.offlinePage()
+                }
                 Choice(Icons.Rounded.Sensors,"Волна по треку") { ui.mix("track:${song.id}",song.title,true) }
                 Choice(Icons.Rounded.SkipNext,"Воспроизвести далее") { ui.local.enqueue(song,true) }
                 Choice(Icons.Rounded.Add,"Добавить в конец очереди") { ui.local.enqueue(song,false) }

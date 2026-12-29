@@ -5,7 +5,7 @@ import java.nio.ByteBuffer
 object AudioBridge {
     init { System.loadLibrary("ymx_audio") }
     external fun effect(pcm: ByteBuffer, state: ByteBuffer, length: Int, rate: Int,
-                                 channels: Int, settings: Long, meter: Boolean): Boolean
+                                 channels: Int, settings: Long, meter: Boolean, floating: Boolean = false): Boolean
     external fun version(): Int
     external fun automix(input: DoubleArray, duration: Int, requested: Int): DoubleArray?
     private external fun probe(buffer: ByteBuffer, length: Int): Int

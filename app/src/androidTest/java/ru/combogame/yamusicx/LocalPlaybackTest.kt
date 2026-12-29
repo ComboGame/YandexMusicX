@@ -303,6 +303,28 @@ class LocalPlaybackTest {
         } finally { store.prefs.edit().remove("manual:test-a:35").apply() }
     }
 
+    @Test fun floatPlaybackAndSheet() = session(40) { player,file ->
+        val prefs=ui.activity.getSharedPreferences("appearance",0)
+        try {
+            ui.runOnUiThread {
+                player.setMediaItem(localItem(Uri.fromFile(file),"Проверка Float",0))
+                player.prepare()
+                player.play()
+            }
+            ui.waitUntil(10000) { AudioState.output?.depth==16 }
+            ui.onNodeWithText("Проверка Float").performClick()
+            ui.onNodeWithContentDescription("Опции").performClick()
+            ui.onNodeWithContentDescription("Параметры звука").performClick()
+            ui.onNodeWithText("Качество аудио").performClick()
+            ui.onNodeWithText("Дополнительно").performClick()
+            ui.onAllNodesWithText("Включить Float-выход").onLast().performScrollTo().performClick()
+            ui.waitUntil(10000) { AudioState.output?.encoding=="Float" && AudioState.output?.depth==32 }
+            ui.waitUntil(5000) { ui.runOnUiThread { player.isPlaying && player.currentPosition>500 } }
+            prefs.edit().putBoolean("floatOutput",false).apply()
+            ui.waitUntil(10000) { AudioState.output?.depth==16 }
+        } finally { prefs.edit().remove("floatOutput").apply() }
+    }
+
     @Test fun silentFormatsAndProcessingProfile() = session { player,_ ->
         val assets=androidx.test.platform.app.InstrumentationRegistry.getInstrumentation().context.assets
         val files=listOf("mp3","m4a","flac").map { suffix ->

@@ -56,15 +56,23 @@ internal object Effects {
 
 @androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
 internal class FxRenderers(context: Context, private val fx: FxProcessor) : DefaultRenderersFactory(context) {
+    private val floating = AudioState.floatOutput
     override fun buildAudioSink(context: Context, enableFloatOutput: Boolean,
-                                enableAudioTrackPlaybackParams: Boolean) =
-        DefaultAudioSink.Builder(context)
-            .setEnableFloatOutput(false)
-            .setAudioProcessors(arrayOf(fx)).build()
+                                enableAudioTrackPlaybackParams: Boolean): androidx.media3.exoplayer.audio.AudioSink {
+        val builder = DefaultAudioSink.Builder(context)
+            .setAudioTrackProvider { config, attributes, session, ctx ->
+                DefaultAudioSink.AudioTrackProvider.DEFAULT.getAudioTrack(config, attributes, session, ctx)
+                    .also { fx.outputTrack = java.lang.ref.WeakReference(it) }
+            }
+        if (!floating) return builder.setAudioProcessors(arrayOf(fx)).build()
+        return FloatSink(builder.setEnableFloatOutput(true)
+            .setEnableAudioOutputPlaybackParameters(true).build(), fx)
+    }
 }
 
 @androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
 internal class FxProcessor : BaseAudioProcessor() {
+    @Volatile var outputTrack: java.lang.ref.WeakReference<android.media.AudioTrack>? = null
     private val state = ByteBuffer.allocateDirect(52*8).order(ByteOrder.nativeOrder())
     private var epoch = -1
     private var previous = 0L
@@ -101,7 +109,20 @@ internal class FxProcessor : BaseAudioProcessor() {
         if (n == 0) return
         val out = replaceOutputBuffer(n)
         out.put(inputBuffer).flip()
-        if (Effects.active === this) level.sample(out, inputAudioFormat.channelCount)
+        process(out,inputAudioFormat.sampleRate,inputAudioFormat.channelCount,false)
+    }
+
+    fun resetFloat() {
+        clearHistory()
+        level.reset()
+        rate = 0
+    }
+
+    fun process(out: ByteBuffer, hz: Int, channels: Int, floating: Boolean) {
+        if(channels !in 1..2 || hz !in 8000..192000) return
+        rate = hz
+        val n = out.remaining()
+        if (Effects.active === this) level.sample(out, channels, floating=floating)
         val bits = Effects.controls
         if (epoch != Effects.epoch || (bits == 0L && previous != 0L)) clearHistory()
         previous = bits
@@ -109,7 +130,7 @@ internal class FxProcessor : BaseAudioProcessor() {
         if (Effects.failed || (bits == 0L && !meter)) return
         val start = System.nanoTime()
         val ok = try {
-            AudioBridge.effect(out,state,n,inputAudioFormat.sampleRate,inputAudioFormat.channelCount,bits,meter)
+            AudioBridge.effect(out,state,n,hz,channels,bits,meter,floating)
         } catch (_: LinkageError) { false } catch (_: RuntimeException) { false }
         if (!ok) {
             Effects.failed = true

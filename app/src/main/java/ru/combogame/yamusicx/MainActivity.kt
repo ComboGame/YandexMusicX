@@ -51,6 +51,7 @@ class MainActivity : ComponentActivity() {
                     }
                     return@Oled
                 }
+                LaunchedEffect(library.uid) { offline.refreshProfile() }
                 val local = rememberLocalPlayer()
                 // Let the first Media3 snapshot restore the queue before showing transport controls.
                 // A failed service connection must never block the library.

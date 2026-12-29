@@ -9,6 +9,18 @@ class ProfilesTest {
     private fun offer(codec:String,rate:Int) = JSONObject().put("codec",codec).put("bitrateInKbps",rate)
         .put("preview",false).put("direct",true).put("downloadInfoUrl","https://a.strm.yandex.net/audio")
 
+    @Test fun nestedDirectFlacAndProtectedOffers() {
+        val audio=offer("flac-mp4",0).put("trackId",42).put("url","https://a.strm.yandex.net/song")
+        audio.remove("downloadInfoUrl")
+        val response=JSONObject().put("downloadInfo",audio)
+        assertEquals("FLAC",streamChoice(streamEntries(response,"42"),QualityMode.AUTO)?.codec)
+        assertNull(streamChoice(streamEntries(response,"43"),QualityMode.AUTO))
+        audio.put("transport","encraw")
+        assertNull(streamChoice(streamEntries(response,"42"),QualityMode.AUTO))
+        audio.put("transport","raw").put("preview",true)
+        assertNull(streamChoice(streamEntries(response,"42"),QualityMode.AUTO))
+    }
+
     @Test fun codecAndFallback() {
         val options=JSONArray().put(offer("aac",128)).put(offer("mp3",320))
         assertEquals("MP3",streamChoice(options,QualityMode.AUTO)?.codec)
@@ -34,7 +46,7 @@ class ProfilesTest {
             assertEquals("MP3",stream.codec)
             assertEquals(320,stream.offer.bitrate)
             assertEquals(mapOf("MP3" to listOf(320,192)),stream.offer.available)
-            assertTrue(stream.offer.reason.orEmpty().contains("не предложил FLAC"))
+            assertTrue(stream.offer.reason.orEmpty().contains("Среди доступных потоков нет FLAC"))
         }
         options.put(offer("FLAC",900).put("drm",true))
             .put(offer("FLAC",800).put("direct",false))

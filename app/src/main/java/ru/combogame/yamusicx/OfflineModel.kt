@@ -10,6 +10,8 @@ import androidx.media3.common.MediaItem
 import coil3.imageLoader
 import kotlinx.coroutines.*
 import ru.combogame.yamusicx.playback.localItem
+import ru.combogame.yamusicx.playback.AudioState
+import ru.combogame.yamusicx.data.yandex.*
 import java.io.*
 import java.security.MessageDigest
 
@@ -67,6 +69,11 @@ class OfflineModel(private val app: Application) : AndroidViewModel(app) {
 
     init { runOperation {} }
 
+    suspend fun refreshProfile() {
+        job?.join()
+        runOperation {}
+    }
+
     fun setQuota(mb: Int) {
         if (mb !in limits || busy) return
         limit=mb
@@ -78,6 +85,8 @@ class OfflineModel(private val app: Application) : AndroidViewModel(app) {
         folders.filter { it.name.endsWith(".part") }.forEach { it.deleteRecursively() }
         return folders.filter { it.name.matches(Regex("[a-f0-9]{64}")) }
             .sortedByDescending { it.lastModified() }.mapIndexedNotNull { i,folder ->
+                val owner=File(folder,"owner")
+                if(owner.isFile && owner.readText()!=MusicApi.profile) return@mapIndexedNotNull null
                 val audio=File(folder,"audio")
                 val label=File(folder,"title")
                 if (!audio.isFile || !label.isFile) return@mapIndexedNotNull null
@@ -146,7 +155,9 @@ class OfflineModel(private val app: Application) : AndroidViewModel(app) {
                 copying=if(sources.size==1) title else "${index+1}/${sources.size} · $title"
                 bytes=0
                 try {
-                    remaining-=writeCopy(uri,title,final,remaining)
+                    (app.contentResolver.openInputStream(uri) ?: throw IOException()).use { input ->
+                        remaining-=writeCopy(input,title,final,remaining)
+                    }
                     saved++
                 } catch(e:CancellationException) {
                     throw e
@@ -165,15 +176,34 @@ class OfflineModel(private val app: Application) : AndroidViewModel(app) {
         }
     }
 
-    private suspend fun writeCopy(uri:Uri,title:String,final:File,remaining:Long):Long {
+    internal fun download(song: Song) {
+        if(busy) return
+        val mode=AudioState.downloads
+        val profile=MusicApi.profile ?: return
+        val final=File(dir,copyKey(Uri.parse("ymx://offline/$profile/${song.id}/${mode.name}")))
+        copying=song.title
+        bytes=0
+        runOperation {
+            if(final.exists()) { notice="Уже в офлайне"; return@runOperation }
+            try {
+                MusicApi.download(song.id,mode) { input,codec ->
+                    if(profile!=MusicApi.profile) throw MusicFailure("Аккаунт изменился")
+                    writeCopy(input,"${song.artist} — ${song.title}",final,limit*MIB-used,profile)
+                    notice="Сохранено в офлайне · $codec"
+                }
+            } catch(e:MusicFailure) { notice=e.reason }
+              catch(_:OutOfSpace) { notice="Недостаточно места для загрузки" }
+        }
+    }
+
+    private suspend fun writeCopy(input:InputStream,title:String,final:File,remaining:Long,owner:String?=null):Long {
         val temp=File(dir,final.name+".part")
         if(!temp.mkdirs()) throw IOException()
         try {
+            if(owner!=null) File(temp,"owner").writeText(owner)
             File(temp,"title").writeText(title)
-            val size=(app.contentResolver.openInputStream(uri) ?: throw IOException()).use { input ->
-                File(temp,"audio").outputStream().use { out ->
-                    copyLimited(input,out,remaining,{dir.usableSpace}) { bytes=it }
-                }
+            val size=File(temp,"audio").outputStream().use { out ->
+                copyLimited(input,out,remaining,{dir.usableSpace}) { bytes=it }
             }
             currentCoroutineContext().ensureActive()
             if(!temp.renameTo(final)) throw IOException()

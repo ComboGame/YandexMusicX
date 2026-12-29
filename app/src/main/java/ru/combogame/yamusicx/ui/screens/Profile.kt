@@ -294,44 +294,81 @@ fun ToggleSetting(title:String, checked:Boolean, onChange:(Boolean)->Unit) {
 @Composable
 fun Quality(ui: MusicUi) {
     Header("Качество аудио")
-    var picker by remember { mutableStateOf<String?>(null) }
+    QualityRows(ui)
+}
+
+private fun QualityMode.summary() = when(this) {
+    QualityMode.FLAC -> "FLAC, ~1К кбит/с, ~10МБ в минуту"
+    QualityMode.AUTO -> "Авто · FLAC, если доступен"
+    QualityMode.MP3 -> "MP3, ~320 кбит/с, ~2,4 МБ в минуту"
+    QualityMode.AAC -> "AAC, ~192 кбит/с, ~1,4 МБ в минуту"
+    QualityMode.SAVE -> "Экономия, до 128 кбит/с, ~1 МБ в минуту"
+}
+
+@Composable
+internal fun QualityRows(ui: MusicUi) {
     val prefs=ui.look.prefs
-    val modes=listOf(Triple("wifi","Wi-Fi",AudioState.wifi),
-        Triple("mobile","Мобильная сеть",AudioState.mobile),Triple("downloads","Загрузки",AudioState.downloads))
-    modes.forEach { (key,title,mode) ->
-        Row(Modifier.fillMaxWidth().clickable { picker=key }.padding(horizontal=16.dp,vertical=13.dp),
-            verticalAlignment=Alignment.CenterVertically) {
-            Text(title,Modifier.weight(1f))
-            Text(mode.label,color=Green,fontSize=15.sp)
-            Icon(Icons.Rounded.KeyboardArrowDown,null,tint=Muted)
+    var picker by rememberSaveable { mutableStateOf<String?>(null) }
+    var expanded by rememberSaveable { mutableStateOf(false) }
+    val modes=listOf(Triple("wifi","Воспроизведение через Wi-Fi",AudioState.wifi),
+        Triple("mobile","Воспроизведение через сотовую связь",AudioState.mobile),
+        Triple("downloads","Кеширование/Загрузка",AudioState.downloads))
+    @Composable fun Option(title: String, subtitle: String, arrow: Boolean = false, click: () -> Unit) {
+        Row(Modifier.fillMaxWidth().heightIn(min=72.dp).clickable(onClick=click)
+            .padding(horizontal=16.dp,vertical=10.dp),verticalAlignment=Alignment.CenterVertically) {
+            Column(Modifier.weight(1f)) {
+                Text(title,color=Color.White,fontSize=17.sp,lineHeight=20.sp)
+                Text(subtitle,color=Color.White.copy(.66f),fontSize=14.sp,lineHeight=19.sp)
+            }
+            if(arrow) Icon(if(expanded) Icons.Rounded.KeyboardArrowUp else Icons.Rounded.KeyboardArrowDown,
+                null,tint=Color.White.copy(.75f))
         }
     }
-    Text("Со следующего трека. Если нужного формата нет, плеер выберет доступный. Варианты для трека видны в «Источнике». Для загрузок пока сохраняется только предпочтение.",
-        Modifier.padding(horizontal=16.dp),color=Muted,fontSize=13.sp,lineHeight=18.sp)
-    Header("Обработка")
-    Row(Modifier.padding(horizontal=16.dp),horizontalArrangement=Arrangement.spacedBy(8.dp)) {
-        listOf(false to "Микс",true to "Чистый").forEach { (clean,title) ->
-            Chip(title,AudioState.clean==clean) {
-                prefs.edit().putBoolean("clean",clean).apply()
+    modes.forEach { (key,title,mode) ->
+        Option(title,mode.summary()) { picker=key }
+    }
+    Option("Дополнительно","Включить Float-выход",true) { expanded=!expanded }
+    if(expanded) {
+        ToggleSetting("Включить Float-выход", AudioState.floatOutput) {
+            prefs.edit().putBoolean("floatOutput",it).apply()
+        }
+        Text("PCM 32 бит с плавающей точкой. При переключении воспроизведение ненадолго прервётся.",
+            Modifier.padding(horizontal=16.dp),fontSize=14.sp,color=Muted)
+        val stream=AudioState.details?.offer
+        if(stream!=null) {
+            val options=stream.available.entries.joinToString(" · ") { (codec,rates) ->
+                if(rates.isEmpty()) codec else "$codec ${rates.joinToString("/")} кбит/с"
+            }
+            Text("Профиль · ${stream.mode.label}\nДоступные потоки · $options",
+                Modifier.padding(16.dp),fontSize=13.sp,color=Muted)
+        }
+        AudioState.output?.let {
+            Text("AudioTrack · ${it.hz} Гц. Bluetooth может перекодировать звук.",
+                Modifier.padding(horizontal=16.dp),fontSize=13.sp,color=Muted)
+        }
+        Header("Обработка")
+        Row(Modifier.padding(horizontal=16.dp),horizontalArrangement=Arrangement.spacedBy(8.dp)) {
+            listOf(false to "Микс",true to "Чистый").forEach { (clean,title) ->
+                Chip(title,AudioState.clean==clean) {
+                    prefs.edit().putBoolean("clean",clean).apply()
+                }
             }
         }
+        Text(if(AudioState.clean) "Скорость 1×, без эффектов и кроссфейда." else "Доступны скорость, тон, эффекты и кроссфейд.",
+            Modifier.padding(16.dp),color=Muted,fontSize=14.sp)
     }
-    Text(if(AudioState.clean) "Скорость 1×, без эффектов и кроссфейда." else "Доступны скорость, тон, эффекты и кроссфейд.",
-        Modifier.padding(16.dp),color=Muted,fontSize=13.sp)
     picker?.let { key ->
         val (_,title,selected)=modes.first { it.first==key }
         AlertDialog(onDismissRequest={ picker=null },title={ Text(title) },text={
             Column(Modifier.verticalScroll(rememberScrollState()).selectableGroup()) {
+                Text(if(key=="downloads") "Для новых разрешённых загрузок. Локальные файлы сохраняются без изменений."
+                    else "Применяется со следующего трека. Расход трафика приблизительный.",fontSize=13.sp,color=Muted)
                 QualityMode.entries.forEach { mode ->
                     Row(Modifier.fillMaxWidth().selectable(selected==mode,role=Role.RadioButton) {
                         prefs.edit().putString(key,mode.name).apply()
                         picker=null
                     }.padding(vertical=13.dp),verticalAlignment=Alignment.CenterVertically) {
-                        Text(when(mode) {
-                            QualityMode.AUTO -> "Авто · FLAC, если доступен"
-                            QualityMode.SAVE -> "Экономия · до 128 кбит/с, если доступно"
-                            else -> mode.label
-                        },Modifier.weight(1f))
+                        Text(mode.summary(),Modifier.weight(1f))
                         if(selected==mode) Icon(Icons.Rounded.Check,null,tint=Green)
                     }
                 }

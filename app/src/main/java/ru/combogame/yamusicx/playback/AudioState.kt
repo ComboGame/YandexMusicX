@@ -12,7 +12,24 @@ import java.util.concurrent.ConcurrentHashMap
 
 internal data class AudioDetails(val entry: String, val recording: Recording?,
                         val type: String?, val kbps: Int?, val sampleRate: Int?, val channels: Int?,
-                        val offer: StreamOffer?=null, val nominalRate: Boolean=false)
+                        val offer: StreamOffer?=null, val nominalRate: Boolean=false, val depth: Int?=null)
+
+internal data class OutputInfo(val encoding: String, val depth: Int?, val channels: Int, val hz: Int)
+
+internal fun pcmDepth(encoding: Int) = when(encoding) {
+    C.ENCODING_PCM_8BIT -> 8
+    C.ENCODING_PCM_16BIT -> 16
+    C.ENCODING_PCM_24BIT -> 24
+    C.ENCODING_PCM_32BIT,C.ENCODING_PCM_FLOAT -> 32
+    else -> null
+}
+
+// FLAC metadata starts with fLaC, the block header and STREAMINFO.
+internal fun flacDepth(header: ByteArray?): Int? {
+    if(header == null || header.size < 22 || String(header,0,4,Charsets.US_ASCII)!="fLaC" ||
+        header[4].toInt() and 127 != 0) return null
+    return (1 + ((header[20].toInt() and 1) shl 4) + ((header[21].toInt() and 255) shr 4)).takeIf { it>=4 }
+}
 
 @androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
 object AudioState {
@@ -28,7 +45,9 @@ object AudioState {
     var downloads by mutableStateOf(QualityMode.AUTO)
     var cellular by mutableStateOf(false)
     var clean by mutableStateOf(false)
-    var pcm by mutableStateOf("—")
+    var floatOutput by mutableStateOf(false)
+    internal var output by mutableStateOf<OutputInfo?>(null)
+    var device by mutableStateOf("—")
     var route by mutableStateOf("—")
     var waveError by mutableStateOf<String?>(null)
     var retryWave: (() -> Unit)?=null
@@ -57,6 +76,7 @@ object AudioState {
         wifi=mode("wifi")
         mobile=mode("mobile")
         downloads=mode("downloads")
+        floatOutput=prefs.getBoolean("floatOutput",false)
         clean=prefs.getBoolean("clean",false)
         Effects.load(prefs)
         crossfadeMs=if(clean) 0 else prefs.getInt("fade",0)
@@ -67,7 +87,8 @@ object AudioState {
         offered.clear()
         archiveStreams.clear()
         details=null
-        pcm="—"
+        output=null
+        device="—"
         route="—"
         error=null
         waveError=null
@@ -105,7 +126,8 @@ object AudioState {
             } catch (_: Exception) {
                 throw IOException("Поток недоступен")
             }
-            if (eligible && pinned == null) {
+            if (eligible && pinned == null && stream.codec=="FLAC") archiveStreams.putIfAbsent(key,"")
+            if (eligible && pinned == null && stream.codec != "FLAC") {
                 val realId = key.substringAfter("fck:").substringBefore(':').ifEmpty { null }
                 val url = try { archive(id,realId).orEmpty() } catch (_: IOException) { "" }
                 val chosen = archiveStreams.putIfAbsent(key,url) ?: url
@@ -132,6 +154,8 @@ object AudioState {
         val average = (fmt.averageBitrate / 1000).takeIf { it > 0 }
         val rate = average ?: offer?.bitrate?.takeIf { it > 0 }
         details = AudioDetails(item.mediaId,recording(item),fmt.sampleMimeType,rate,fmt.sampleRate.takeIf { it > 0 },fmt.channelCount.takeIf { it > 0 },
-            offer,nominalRate = average == null && rate != null)
+            offer,nominalRate = average == null && rate != null,
+            depth = if(fmt.sampleMimeType == MimeTypes.AUDIO_FLAC) flacDepth(fmt.initializationData.firstOrNull())
+                ?: pcmDepth(fmt.pcmEncoding) else pcmDepth(fmt.pcmEncoding))
     }
 }

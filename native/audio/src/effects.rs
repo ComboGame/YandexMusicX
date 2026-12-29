@@ -25,7 +25,7 @@ fn coefficients(hz: f64, db: f64, rate: f64) -> [f64; 5] {
     ]
 }
 
-fn process(data: &mut [u8], s: &mut State, rate: usize, ch: usize, settings: i64, meter: bool) {
+fn process<const FLOAT: bool>(data: &mut [u8], s: &mut State, rate: usize, ch: usize, settings: i64, meter: bool) {
     let db = |i: usize| ((settings >> (8 * i)) as i8).clamp(-12, 12) as f64;
     let gain = 10f64.powf(db(0) / 20.);
     let target = std::array::from_fn::<_, 5, _>(|i| coefficients(HZ[i], db(i + 1), rate as f64));
@@ -46,7 +46,8 @@ fn process(data: &mut [u8], s: &mut State, rate: usize, ch: usize, settings: i64
     if settings == 0 {
         s[..47].fill(0.);
     }
-    for frame in data.chunks_exact_mut(2 * ch) {
+    let width = if FLOAT { 4 } else { 2 };
+    for frame in data.chunks_exact_mut(width * ch) {
         if settings != 0 {
             s[45] += smooth * (gain - s[45]);
             for (i, band) in target.iter().enumerate() {
@@ -57,8 +58,11 @@ fn process(data: &mut [u8], s: &mut State, rate: usize, ch: usize, settings: i64
             }
         }
         let mut mono = 0.;
-        for (channel, p) in frame.chunks_exact_mut(2).enumerate() {
-            let mut x = i16::from_le_bytes([p[0], p[1]]) as f64 / 32768.;
+        for (channel, p) in frame.chunks_exact_mut(width).enumerate() {
+            let mut x = if FLOAT {
+                f32::from_le_bytes([p[0],p[1],p[2],p[3]]) as f64
+            } else { i16::from_le_bytes([p[0], p[1]]) as f64 / 32768. };
+            if !x.is_finite() { x = 0.; }
             if settings != 0 {
                 x *= s[45];
                 for i in 0..5 {
@@ -74,7 +78,11 @@ fn process(data: &mut [u8], s: &mut State, rate: usize, ch: usize, settings: i64
                     let excess = x.abs() - 0.92;
                     x = x.signum() * (0.92 + 0.08 * excess / (0.08 + excess));
                 }
-                p.copy_from_slice(&((x * 32768.).round() as i16).to_le_bytes());
+                if FLOAT {
+                    p.copy_from_slice(&(x as f32).to_le_bytes());
+                } else {
+                    p.copy_from_slice(&((x * 32768.).round() as i16).to_le_bytes());
+                }
             }
             mono += x;
         }
@@ -92,7 +100,7 @@ fn process(data: &mut [u8], s: &mut State, rate: usize, ch: usize, settings: i64
             s[47 + i] = if HZ[i] >= rate as f64 * 0.48 {
                 0.
             } else {
-                (2. * power.sqrt() / (data.len() / (2 * ch)).max(1) as f64).min(1.)
+                (2. * power.sqrt() / (data.len() / (width * ch)).max(1) as f64).min(1.)
             };
         }
     }
@@ -109,11 +117,12 @@ pub extern "system" fn Java_ru_combogame_yamusicx_playback_AudioBridge_effect(
     channels: i32,
     settings: i64,
     meter: u8,
+    float: u8,
 ) -> u8 {
     if !(8000..=192000).contains(&rate)
         || !(1..=2).contains(&channels)
         || len <= 0
-        || len % (channels * 2) != 0
+        || len % (channels * if float != 0 {4} else {2}) != 0
     {
         return 0;
     }
@@ -133,7 +142,8 @@ pub extern "system" fn Java_ru_combogame_yamusicx_playback_AudioBridge_effect(
     // Copy state to avoid relying on Java buffer alignment.
     unsafe {
         let mut local = h.cast::<State>().read_unaligned();
-        process(
+        let run = if float != 0 {process::<true>} else {process::<false>};
+        run(
             std::slice::from_raw_parts_mut(p, n),
             &mut local,
             rate as usize,
@@ -150,14 +160,20 @@ pub extern "system" fn Java_ru_combogame_yamusicx_playback_AudioBridge_effect(
 mod tests {
     use super::*;
     #[test]
+    fn float_gain_preserves_sub_pcm16_samples() {
+        let mut data = 0.000001f32.to_le_bytes();
+        process::<true>(&mut data,&mut [0.;52],48000,1,6,false);
+        assert!((f32::from_le_bytes(data)-0.00000199526).abs()<1e-10);
+    }
+    #[test]
     fn exact_bypass_and_silent_input() {
         let mut data: Vec<u8> = (0..=255).collect();
         let original = data.clone();
         let mut s = [0.; 52];
-        process(&mut data, &mut s, 44100, 2, 0, true);
+        process::<false>(&mut data, &mut s, 44100, 2, 0, true);
         assert_eq!(original, data);
         data.fill(0);
-        process(&mut data, &mut s, 44100, 2, 0x0c0c0c0c0c0c, false);
+        process::<false>(&mut data, &mut s, 44100, 2, 0x0c0c0c0c0c0c, false);
         assert!(data.iter().all(|&b| b == 0));
     }
     #[test]
@@ -167,16 +183,16 @@ mod tests {
             for db in [6, 12, 244, 6] {
                 let mut data = [255, 127, 0, 0].repeat(4096);
 
-                process(&mut data, &mut s, rate, 2, db * 0x010101010101, true);
+                process::<false>(&mut data, &mut s, rate, 2, db * 0x010101010101, true);
                 assert!(s.iter().all(|x| x.is_finite()));
                 assert!(data.chunks_exact(4).all(|p| p[2..] == [0, 0]));
             }
         }
         let before = s[45];
-        process(&mut [0; 4], &mut s, 192000, 2, 12, false);
+        process::<false>(&mut [0; 4], &mut s, 192000, 2, 12, false);
         assert!(s[45] > before && s[45] - before < 0.005);
         let mut data = [255, 127, 0, 128].repeat(128);
-        process(&mut data, &mut [0.; 52], 48000, 2, 12, false);
+        process::<false>(&mut data, &mut [0.; 52], 48000, 2, 12, false);
         assert!(data.chunks_exact(4).all(|x| x[1] == 127 && x[3] == 128));
     }
     #[test]
@@ -187,7 +203,7 @@ mod tests {
             data.extend_from_slice(&(((TAU * i as f64 / 48.).sin() * 3200.) as i16).to_le_bytes());
         }
         let mut s = [0.; 52];
-        process(&mut data, &mut s, 48000, 1, 6 << 24, true);
+        process::<false>(&mut data, &mut s, 48000, 1, 6 << 24, true);
         assert!((0.18..0.21).contains(&s[49]));
         assert!(s[48] < 0.01 && s[50] < 0.01);
     }

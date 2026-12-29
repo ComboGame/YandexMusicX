@@ -57,15 +57,32 @@ class ArchiveStreamTest {
         assertTrue(nativeIds.all { it == "123" })
     }
 
-    private fun play(item: MediaItem, sources: DataSource.Factory, expectedMime: String) {
+    @Test fun directFlacToFloat() {
+        val original=remoteItem(Song("123","Test","Artist"),"Test")
+        val item=original.buildUpon().setCustomCacheKey(original.playbackKey(true)).build()
+        val resolver=AudioState.TrackResolver(
+            archive={ _,_ -> error("FLAC should not be replaced") },
+            nativeStream={ _,mode -> Stream("asset:///quiet.flac","FLAC",StreamOffer(mode,0,emptyMap(),null)) }
+        )
+        val assets=DataSource.Factory { AssetDataSource(instrumentation.context) }
+        play(item,ResolvingDataSource.Factory(assets,resolver),"audio/flac",true)
+    }
+
+    private fun play(item: MediaItem, sources: DataSource.Factory, expectedMime: String, floating:Boolean=false) {
         val context = instrumentation.targetContext
         val started = CountDownLatch(1)
+        val fx=FxProcessor()
         lateinit var player: ExoPlayer
         var playbackError: PlaybackException? = null
         var mime: String? = null
         var current: MediaItem? = null
         instrumentation.runOnMainSync {
-            player = ExoPlayer.Builder(context)
+            val old=AudioState.floatOutput
+            val factory=try {
+                AudioState.floatOutput=floating
+                FxRenderers(context,fx)
+            } finally { AudioState.floatOutput=old }
+            player = ExoPlayer.Builder(context,factory)
                 .setMediaSourceFactory(DefaultMediaSourceFactory(context).setDataSourceFactory(sources)).build()
             player.volume = 0f
             player.addListener(object : Player.Listener {
@@ -88,6 +105,12 @@ class ArchiveStreamTest {
             assertTrue("Playback timed out", started.await(10, TimeUnit.SECONDS))
             playbackError?.let { throw it }
             assertEquals(expectedMime, mime)
+            if(floating) {
+                val deadline=android.os.SystemClock.elapsedRealtime()+5000
+                while(fx.outputTrack?.get()==null && android.os.SystemClock.elapsedRealtime()<deadline)
+                    Thread.sleep(25)
+                assertEquals(android.media.AudioFormat.ENCODING_PCM_FLOAT,fx.outputTrack?.get()?.audioFormat)
+            }
             assertEquals(item.mediaId, current?.mediaId)
             assertEquals("123", current?.trackId)
         } finally {

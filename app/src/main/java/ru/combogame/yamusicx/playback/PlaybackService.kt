@@ -106,6 +106,7 @@ class PlaybackService : MediaLibraryService() {
                 player.pause()
                 AudioState.timer = 0L
             }
+            if (player.isPlaying && (AudioState.output==null || AudioState.device=="—")) route()
             handler.postDelayed(this,1000)
         }
     }
@@ -131,24 +132,23 @@ class PlaybackService : MediaLibraryService() {
                 }
                 override fun onAudioTrackInitialized(eventTime:AnalyticsListener.EventTime,audioTrackConfig:AudioSink.AudioTrackConfig) {
                     val config=audioTrackConfig
-                    val encoding=when(config.encoding) {
-                        C.ENCODING_PCM_16BIT -> "PCM 16 бит"
-                        C.ENCODING_PCM_FLOAT -> "PCM Float"
-                        C.ENCODING_PCM_24BIT -> "PCM 24 бита"
-                        C.ENCODING_PCM_32BIT -> "PCM 32 бита"
-                        else -> "AudioTrack"
+                    outputs[engine]=OutputInfo(if(config.encoding==C.ENCODING_PCM_FLOAT) "Float" else "Integer",
+                        pcmDepth(config.encoding), Integer.bitCount(config.channelConfig),config.sampleRate)
+                    if(engine===player) {
+                        AudioState.output=outputs[engine]
+                        route()
                     }
-                    outputs[engine]="$encoding · ${config.sampleRate} Гц"
-                    if(engine===player) AudioState.pcm=outputs[engine]!!
                 }
                 override fun onAudioTrackReleased(eventTime:AnalyticsListener.EventTime,audioTrackConfig:AudioSink.AudioTrackConfig) {
-                    outputs.remove(engine)
-                    if(engine===player) AudioState.pcm="—"
+                    // Releases may arrive after the next AudioTrack has already started.
+                    val live = liveOutput(engine)
+                    if (live == null) outputs.remove(engine) else outputs[engine]=live
+                    if(engine===player) AudioState.output=live
                 }
             })
         }
 
-    private val outputs=java.util.WeakHashMap<ExoPlayer,String>()
+    private val outputs=java.util.WeakHashMap<ExoPlayer,OutputInfo>()
 
     private val fade = Crossfade(handler,{ player },{ buildPlayer(false) },::promote,scope,Automix(this))
 
@@ -161,7 +161,8 @@ class PlaybackService : MediaLibraryService() {
         next.setHandleAudioBecomingNoisy(true)
         session.setPlayer(next)
         player=next
-        AudioState.pcm=outputs[next] ?: "—"
+        AudioState.output=outputs[next]
+        route()
         syncWave()
         player.addListener(listener)
         previous.release()
@@ -212,10 +213,36 @@ class PlaybackService : MediaLibraryService() {
         } finally { switching = false }
     }
 
+    // AudioSink format is fixed when renderers are created. Replace both the main
+    // renderer and any preloaded fade player, keeping the session and queue.
+    private fun restartOutput() {
+        fade.cancel()
+        val old = player
+        val playing = old.playWhenReady && old.playbackState != Player.STATE_ENDED
+        val ready = old.playbackState != Player.STATE_IDLE && old.playbackState != Player.STATE_ENDED
+        val next = buildPlayer(true)
+        next.repeatMode = old.repeatMode
+        next.shuffleModeEnabled = old.shuffleModeEnabled
+        next.volume = old.volume
+        next.playbackParameters = old.playbackParameters
+        if(old.mediaItemCount > 0) next.setMediaItems(List(old.mediaItemCount,old::getMediaItemAt),
+            old.currentMediaItemIndex,old.currentPosition.coerceAtLeast(0))
+        old.removeListener(listener)
+        old.pause()
+        player = next
+        session.setPlayer(next)
+        next.addListener(listener)
+        old.release()
+        AudioState.output = null
+        if(ready || playing) next.prepare()
+        next.playWhenReady = playing
+    }
+
     private val options = android.content.SharedPreferences.OnSharedPreferenceChangeListener { _,key ->
         if (key=="keepQueue") save()
         val old=AudioState.quality
         AudioState.preferences(preferences)
+        if(key=="floatOutput") restartOutput()
         if(key=="clean") {
             if(AudioState.clean) player.playbackParameters=PlaybackParameters.DEFAULT
             Effects.epoch++
@@ -249,19 +276,33 @@ class PlaybackService : MediaLibraryService() {
     }
 
     private val audio by lazy { getSystemService(AudioManager::class.java) }
+    private fun liveOutput(engine: ExoPlayer): OutputInfo? {
+        val track = processors[engine]?.outputTrack?.get() ?: return null
+        if(track.state!=android.media.AudioTrack.STATE_INITIALIZED) return null
+        return OutputInfo(if(track.audioFormat==C.ENCODING_PCM_FLOAT) "Float" else "Integer",
+            pcmDepth(track.audioFormat),track.channelCount,track.sampleRate)
+    }
+
     private fun route() {
-        AudioState.route=if(android.os.Build.VERSION.SDK_INT>=33) runCatching {
-            val attributes=android.media.AudioAttributes.Builder().setUsage(android.media.AudioAttributes.USAGE_MEDIA).build()
-            audio.getAudioDevicesForAttributes(attributes).map { device ->
-                when(device.type) {
-                    AudioDeviceInfo.TYPE_BUILTIN_SPEAKER -> "Динамик"
-                    AudioDeviceInfo.TYPE_BLUETOOTH_A2DP,AudioDeviceInfo.TYPE_BLE_HEADSET,AudioDeviceInfo.TYPE_BLE_SPEAKER -> "Bluetooth"
-                    AudioDeviceInfo.TYPE_USB_HEADSET,AudioDeviceInfo.TYPE_USB_DEVICE,AudioDeviceInfo.TYPE_USB_ACCESSORY -> "USB"
-                    AudioDeviceInfo.TYPE_WIRED_HEADSET,AudioDeviceInfo.TYPE_WIRED_HEADPHONES -> "Наушники"
-                    else -> "—"
-                }
-            }.distinct().joinToString().ifEmpty { "—" }
-        }.getOrDefault("—") else "—"
+        val track = processors[player]?.outputTrack?.get()
+        liveOutput(player)?.let { AudioState.output=it }
+        val device = runCatching { track?.routedDevice }.getOrNull()
+            ?: if(android.os.Build.VERSION.SDK_INT>=33) runCatching {
+                val attributes=android.media.AudioAttributes.Builder().setUsage(android.media.AudioAttributes.USAGE_MEDIA).build()
+                val type=audio.getAudioDevicesForAttributes(attributes).singleOrNull()?.type
+                audio.getDevices(AudioManager.GET_DEVICES_OUTPUTS).singleOrNull { it.type==type }
+            }.getOrNull() else null
+        AudioState.device=device?.productName?.toString()?.takeIf { it.isNotBlank() } ?: "—"
+        AudioState.route=when(device?.type) {
+            AudioDeviceInfo.TYPE_BUILTIN_SPEAKER -> "Динамик"
+            AudioDeviceInfo.TYPE_BLUETOOTH_A2DP -> "BT A2DP"
+            AudioDeviceInfo.TYPE_BLUETOOTH_SCO -> "BT SCO"
+            AudioDeviceInfo.TYPE_BLE_HEADSET,AudioDeviceInfo.TYPE_BLE_SPEAKER -> "BT LE"
+            AudioDeviceInfo.TYPE_USB_HEADSET,AudioDeviceInfo.TYPE_USB_DEVICE,AudioDeviceInfo.TYPE_USB_ACCESSORY -> "USB"
+            AudioDeviceInfo.TYPE_WIRED_HEADSET,AudioDeviceInfo.TYPE_WIRED_HEADPHONES -> "Наушники"
+            AudioDeviceInfo.TYPE_HDMI -> "HDMI"
+            else -> "—"
+        }
     }
     // A headset can disappear during transient focus loss, before playback resumes.
     private val routes = object : AudioDeviceCallback() {
@@ -342,6 +383,15 @@ class PlaybackService : MediaLibraryService() {
                 val resume = player.playWhenReady
                 handler.post {
                     if (player.playerError !== error || player.currentMediaItem != failed) return@post
+                    if (AudioState.floatOutput && error.errorCode in listOf(
+                            PlaybackException.ERROR_CODE_AUDIO_TRACK_INIT_FAILED,
+                            PlaybackException.ERROR_CODE_AUDIO_TRACK_WRITE_FAILED)) {
+                        android.widget.Toast.makeText(this@PlaybackService,
+                            "Float недоступен. Возвращаем обычный PCM.",android.widget.Toast.LENGTH_LONG).show()
+                        preferences.edit().putBoolean("floatOutput",false).apply()
+                        if (!resume) player.prepare()
+                        return@post
+                    }
                     if (failed.trackId != null) {
                         val source = AudioState.recording(failed)
                         if (source != null && rejected.add(source.uri)) {

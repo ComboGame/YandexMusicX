@@ -68,8 +68,9 @@ fun AudioOptions(ui: MusicUi, track: Playback, top: Dp, margin: Dp) {
                     .background(if(selected) line else Color.Transparent),
                     horizontalArrangement=Arrangement.Center,verticalAlignment=Alignment.CenterVertically) {
                     if(selected) Icon(Icons.Rounded.Check,null,Modifier.padding(end=8.dp).size(18.dp))
-                    Text(name,fontSize=14.sp)
+                    Text(name,fontSize=15.sp)
                 }
+                if(index==0) VerticalDivider(Modifier.height(41.dp),color=line)
             }
         }
         HorizontalDivider(Modifier.padding(vertical=15.dp),color=line)
@@ -113,19 +114,19 @@ fun AudioOptions(ui: MusicUi, track: Playback, top: Dp, margin: Dp) {
                     pitch=(pitchValue.coerceIn(.5f,2f)*20).roundToInt()/20f
                     player.playbackParameters=PlaybackParameters(speed,pitch)
                 }
-                Row(Modifier.fillMaxWidth().sheet().background(Color.White.copy(.1f)),verticalAlignment=Alignment.CenterVertically) {
-                    ToggleSetting("Связать скорость и тон",sync) { sync=it; if(it) apply(speed,speed) }
-                }
                 Column(Modifier.fillMaxWidth().sheet()) {
                     Row(Modifier.padding(15.dp),verticalAlignment=Alignment.CenterVertically) {
-                        Icon(Icons.Rounded.Speed,null)
-                        Text("Скорость воспроизведения",Modifier.padding(start=10.dp),fontSize=15.sp)
+                        Icon(Icons.Rounded.Speed,null,Modifier.size(28.dp))
+                        Text("Скорость воспроизведения",Modifier.padding(start=12.dp),fontSize=17.sp)
                     }
                     HorizontalDivider(color=line)
                     Parameter("Скорость",speed) { apply(it,if(sync) it else pitch) }
                     OutlinedButton(onClick={ apply(1f,1f) },modifier=Modifier.padding(horizontal=16.dp).fillMaxWidth(),
                         border=BorderStroke(1.dp,line)) { Text("Сбросить",color=Color.White) }
                     Parameter("Тон",pitch) { apply(if(sync) it else speed,it) }
+                }
+                Row(Modifier.fillMaxWidth().sheet().background(Color.White.copy(.1f)),verticalAlignment=Alignment.CenterVertically) {
+                    ToggleSetting("Связать скорость и тон",sync) { sync=it; if(it) apply(speed,speed) }
                 }
                 }
             }
@@ -142,55 +143,7 @@ fun AudioOptions(ui: MusicUi, track: Playback, top: Dp, margin: Dp) {
             Icon(Icons.Rounded.KeyboardArrowUp,"Параметры звука",Modifier.padding(9.dp))
         }
     }
-    if(details) ModalBottomSheet(onDismissRequest={ details=false },containerColor=Color.Black,
-        sheetState=rememberModalBottomSheetState(skipPartiallyExpanded=true)) {
-        Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(bottom=20.dp)) {
-            @Composable fun Technical(title:String,content:@Composable ColumnScope.()->Unit) {
-                Column(Modifier.fillMaxWidth().padding(horizontal=16.dp)
-                    .border(1.dp,Color.White.copy(.16f),RoundedCornerShape(13.dp)).padding(bottom=8.dp)) {
-                    Text(title,Modifier.padding(16.dp,12.dp),fontWeight=FontWeight.SemiBold,fontSize=15.sp)
-                    HorizontalDivider(Modifier.padding(bottom=6.dp),color=Color.White.copy(.13f))
-                    content()
-                }
-            }
-            @Composable fun Value(label:String,value:String) {
-                Row(Modifier.fillMaxWidth().padding(16.dp,3.dp),Arrangement.spacedBy(12.dp)) {
-                    Text(label,Modifier.weight(1f),color=Muted,fontSize=14.sp)
-                    Text(value,Modifier.weight(1f),textAlign=TextAlign.End,fontWeight=FontWeight.Medium,fontSize=14.sp)
-                }
-            }
-            Technical("Источник") {
-                if(info==null) Text("Параметры появятся после подготовки трека к воспроизведению.",
-                    Modifier.padding(16.dp,6.dp),color=Muted,fontSize=14.sp)
-                Value("Кодек",format)
-                Value(if(info?.nominalRate == true) "Заявленный битрейт" else "Битрейт",rate)
-                Value("Частота дискретизации",info?.sampleRate?.let { "$it Гц" } ?: "—")
-                Value("Каналы",info?.channels?.toString() ?: "—")
-                Value("Поток",track.recording?.sourceName ?: when {
-                    track.song == null -> "Файл"
-                    info == null -> "—"
-                    else -> "Яндекс Музыка"
-                })
-                info?.offer?.let { offer ->
-                    Value("Запрошенное качество",offer.mode.label)
-                    Value("Доступные потоки",offer.available.entries.joinToString("\n") { (codec, rates) ->
-                        if (rates.isEmpty()) codec else "$codec ${rates.joinToString(" / ")} кбит/с"
-                    })
-                    offer.reason?.let { Text(it,Modifier.padding(16.dp,6.dp),color=Muted,fontSize=14.sp) }
-                }
-            }
-            Icon(Icons.Rounded.ArrowDownward,null,Modifier.align(Alignment.CenterHorizontally).padding(vertical=9.dp),tint=Muted)
-            Technical("Вывод") {
-                Value("AudioTrack",AudioState.pcm)
-                Value("Маршрут Android",AudioState.route)
-                Value("Профиль сети",if(AudioState.cellular) "Мобильная сеть" else "Wi-Fi")
-            }
-            Text("Параметры AudioTrack относятся к выходу приложения. Bluetooth может перекодировать звук.",
-                Modifier.padding(16.dp,6.dp),color=Muted,fontSize=13.sp)
-            HorizontalDivider(Modifier.padding(top=16.dp))
-            Quality(ui)
-        }
-    }
+    if(details) SoundDetails(ui,info) { details=false }
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -226,19 +179,28 @@ fun CrossfadeChoice(ui: MusicUi) {
         AudioState.automix -> "Automix · до ${ms/1000} с"
         else -> "${ms/1000} с"
     }
-    Row(Modifier.fillMaxWidth().clip(RoundedCornerShape(14.dp)).background(Color.White.copy(.15f))
+    Row(Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp)).border(1.dp,Color.White.copy(.23f),RoundedCornerShape(12.dp)).background(Color.White.copy(.21f))
         .clickable { open=true }.padding(16.dp),verticalAlignment=Alignment.CenterVertically) {
-        Icon(Icons.Rounded.GraphicEq,null)
+        Canvas(Modifier.size(28.dp)) {
+            for(i in 0..3) {
+                val r=(7+i*5).dp.toPx()
+                drawArc(Color.White,-25f,50f,false,androidx.compose.ui.geometry.Offset((6+i*5).dp.toPx()-2*r,center.y-r),
+                    androidx.compose.ui.geometry.Size(r*2,r*2),
+                    style=androidx.compose.ui.graphics.drawscope.Stroke(2.dp.toPx(),cap=StrokeCap.Round))
+            }
+        }
         Column(Modifier.weight(1f).padding(start=12.dp)) {
-            Text("Кроссфейд")
+            Text("Кроссфейд",fontSize=17.sp)
             Text(summary,color=Color.White.copy(.72f),fontSize=13.sp)
         }
-        Icon(Icons.AutoMirrored.Rounded.KeyboardArrowRight,null)
+        Text("БЕТА",Modifier.background(Color.White.copy(.18f),CircleShape).padding(5.dp,1.dp),
+            fontSize=11.sp,fontWeight=FontWeight.Medium)
+        Icon(Icons.AutoMirrored.Rounded.KeyboardArrowRight,null,tint=Muted)
     }
     if(open) {
         var seconds by remember { mutableIntStateOf(ms/1000) }
         var auto by remember { mutableStateOf(AudioState.automix) }
-        AlertDialog(onDismissRequest={ open=false },title={ Text("Кроссфейд") },text={
+        AlertDialog(onDismissRequest={ open=false },title={ Text("Кроссфейд",fontSize=17.sp) },text={
             Column(Modifier.verticalScroll(rememberScrollState())) {
                 Text(if(seconds==0) "Выключен" else "Длительность · $seconds с",fontWeight=FontWeight.Medium)
                 Slider(seconds.toFloat(),{ seconds=it.roundToInt(); if(seconds==0) auto=false },valueRange=0f..12f,steps=11)
@@ -297,9 +259,9 @@ fun EqualizerPanel(ui: MusicUi) {
     ToggleSetting("Эквалайзер",fx.enabled && !failed) { save(fx.copy(enabled=it)) }
     Text(when {
         failed -> "Обработка остановлена из-за ошибки. Включите эквалайзер повторно."
-        rate == 0 -> "Настройки сохранятся. Для обработки нужен трек PCM 16 бит, моно или стерео."
+        rate == 0 -> "Настройки сохранятся. Для обработки нужен моно- или стереотрек PCM."
         !fx.enabled -> "Эффекты выключены. Выберите профиль или включите эквалайзер."
-        else -> "PCM 16 бит · $rate Гц · ограничитель пиков" +
+        else -> """${if(AudioState.output?.encoding=="Float") "Float 32 бит" else "PCM 16 бит"} · $rate Гц · ограничитель пиков""" +
             if (cost > 0) " · $cost мкс на блок" else ""
     },color=Muted,fontSize=13.sp)
     Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),horizontalArrangement=Arrangement.spacedBy(6.dp)) {

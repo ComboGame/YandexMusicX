@@ -18,19 +18,20 @@ internal class PcmLevel {
 
     fun reset() { measuredAt = 0L }
 
-    // Sample at most 64 PCM16 frames per buffer while the animation is reading.
-    fun sample(pcm: ByteBuffer, channels: Int, now: Long = System.nanoTime()) {
+    // Sample at most 64 frames per buffer while the animation is reading.
+    fun sample(pcm: ByteBuffer, channels: Int, now: Long = System.nanoTime(), floating: Boolean = false) {
         val request = requestedAt
         if (request == 0L || now - request > FRESH_NS || channels !in 1..2) return
-        val frames = pcm.remaining() / (2 * channels)
+        val width = if(floating) 4 else 2
+        val frames = pcm.remaining() / (width * channels)
         if (frames == 0) return
         val count = minOf(frames, 64)
         var energy = 0f
         for (i in 0 until count) {
             val frame = (i.toLong() * (frames - 1) / maxOf(1, count - 1)).toInt()
-            val offset = pcm.position() + frame * channels * 2
+            val offset = pcm.position() + frame * channels * width
             for (ch in 0 until channels) {
-                val value = pcm.getShort(offset + ch * 2).toFloat() / 32768f
+                val value = if(floating) pcm.getFloat(offset + ch * 4) else pcm.getShort(offset + ch * 2).toFloat() / 32768f
                 energy += value * value
             }
         }
