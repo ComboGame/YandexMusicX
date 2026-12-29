@@ -162,6 +162,50 @@ private fun JSONObject.protectedAudio() =
     listOf("encrypted","drm").any { has(it) && optBoolean(it,true) } ||
     !isNull("key") || optString("transport").lowercase().startsWith("enc")
 
+// FileInfo is a single selected file, unlike the legacy DownloadInfo list.
+// Accept only a matching, clear lossless response from the signed-in account.
+internal fun losslessFile(result: JSONObject, id: String, mode: QualityMode): Stream? {
+    if (mode!=QualityMode.FLAC && mode!=QualityMode.AUTO) return null
+    fun find(value: Any?, depth: Int, matched: Boolean): String? {
+        if (depth > 5) return null
+        if (value is JSONArray) {
+            for (i in 0 until value.length()) find(value.opt(i), depth+1, matched)?.let { return it }
+            return null
+        }
+        if (value !is JSONObject || !value.isNull("error") || value.protectedAudio() ||
+            value.has("preview") && value.optBoolean("preview",true) ||
+            value.has("direct") && !value.optBoolean("direct") ||
+            value.has("trackId") && value.optString("trackId") != id ||
+            value.has("transport") && value.optString("transport") != "raw" ||
+            value.has("quality") && value.optString("quality") != "lossless") return null
+        val identified = matched || value.has("trackId")
+        if (value.has("codec")) {
+            if (!identified || !value.isFlac() || !value.has("transport") || !value.has("quality")) return null
+            return value.audioLink()
+        }
+        for (key in listOf("downloadInfo","download-info","result","data"))
+            find(value.opt(key), depth+1, identified)?.let { return it }
+        return null
+    }
+    val link = find(result,0,false) ?: return null
+    return Stream(link,"FLAC",StreamOffer(mode,0,mapOf("FLAC" to emptyList()),null))
+}
+
+private fun JSONObject.audioLink(): String? {
+    for (key in listOf("downloadInfoUrl","url")) audioUrl(optString(key))?.let { return it }
+    val urls = optJSONArray("urls") ?: return null
+    for (i in 0 until urls.length()) audioUrl(urls.optString(i))?.let { return it }
+    return null
+}
+
+private fun audioUrl(raw: String): String? {
+    val link=raw.toHttpUrlOrNull() ?: return null
+    if (!link.isHttps || link.port != 443 || link.username.isNotEmpty() || link.password.isNotEmpty() ||
+        listOf("strm.yandex.net","strm.yandex.ru","storage.yandex.net","storage.yandexcloud.net")
+            .none { allowed -> link.host == allowed || link.host.endsWith(".$allowed") }) return null
+    return link.toString()
+}
+
 internal fun streamChoice(options: JSONArray, limit: Int) =
     streamChoice(options, if(limit<=128) QualityMode.SAVE else QualityMode.AUTO)
 
@@ -171,13 +215,8 @@ internal fun streamChoice(options: JSONArray, mode: QualityMode): Stream? {
         val codec=if(it.isFlac()) "FLAC" else it.optString("codec").trim().uppercase()
         if (it.optBoolean("preview",true) || !it.optBoolean("direct") || codec !in setOf("MP3","AAC","FLAC") ||
             it.protectedAudio()) return@mapNotNull null
-        val link = it.optString("downloadInfoUrl").ifBlank { it.optString("url") }.ifBlank {
-            it.optJSONArray("urls")?.optString(0).orEmpty()
-        }.toHttpUrlOrNull() ?: return@mapNotNull null
-        if (!link.isHttps || link.port != 443 || link.username.isNotEmpty() || link.password.isNotEmpty() ||
-            listOf("strm.yandex.net","strm.yandex.ru","storage.yandex.net","storage.yandexcloud.net")
-                .none { allowed -> link.host == allowed || link.host.endsWith(".$allowed") }) return@mapNotNull null
-        Candidate(link.toString(), it.optInt("bitrateInKbps").coerceAtLeast(0),codec)
+        val link = it.audioLink() ?: return@mapNotNull null
+        Candidate(link, it.optInt("bitrateInKbps").coerceAtLeast(0),codec)
     }
     val best=choices.maxWithOrNull(compareBy<Candidate> { it.codec=="FLAC" }.thenBy { it.bitrate }) ?: return null
     val available = choices.groupBy { it.codec }.mapValues { (_, variants) ->

@@ -21,6 +21,62 @@ class ProfilesTest {
         assertNull(streamChoice(streamEntries(response,"42"),QualityMode.AUTO))
     }
 
+    @Test fun selectedLosslessFileIsNotALegacyDownloadList() {
+        val file=JSONObject().put("trackId",42).put("quality","lossless").put("codec","flac-mp4")
+            .put("transport","raw").put("bitrate",0).put("urls",JSONArray()
+                .put("https://strm.yandex.net.invalid/track").put("https://a.strm.yandex.net/track"))
+        val result=JSONObject().put("downloadInfo",file)
+        fun select()=losslessFile(result,"42",QualityMode.FLAC)
+        assertEquals("https://a.strm.yandex.net/track",select()?.url)
+        assertEquals("FLAC",select()?.codec)
+        assertNull(losslessFile(result,"43",QualityMode.FLAC))
+        assertNull(losslessFile(result,"42",QualityMode.MP3))
+        for(field in listOf("preview","drm","encrypted","key")) {
+            file.put(field,true)
+            assertNull(select())
+            file.remove(field)
+        }
+        file.put("transport","encraw")
+        assertNull(select())
+        file.put("transport","raw").put("codec","mp3")
+        assertNull(select())
+    }
+
+    @Test fun signatureDiagnosticDoesNotCacheUnrelatedFailures() {
+        assertTrue(missingSignature("Missing required parameter: sign"))
+        assertFalse(missingSignature("Missing required parameter: quality"))
+        assertFalse(missingSignature("Sign in to your account"))
+        assertFalse(missingSignature("Missing assigned value"))
+    }
+
+    @Test fun nestedLosslessValidatesParentAndMirrors() {
+        val audio = offer("flac",0).put("quality","lossless").put("transport","raw")
+            .put("downloadInfoUrl","https://invalid.example/a")
+            .put("urls",JSONArray().put("http://strm.yandex.net/a").put("https://strm.yandex.net/b"))
+        val parent = JSONObject().put("trackId",42).put("downloadInfo",JSONArray().put(audio))
+        fun select() = losslessFile(parent,"42",QualityMode.AUTO)
+        assertEquals("https://strm.yandex.net/b",select()?.url)
+        assertEquals(select()?.url,streamChoice(JSONArray().put(audio),QualityMode.FLAC)?.url)
+        audio.put("trackId",43)
+        assertNull(select())
+        audio.remove("trackId")
+        parent.put("preview",true)
+        assertNull(select())
+        parent.remove("preview")
+        parent.put("encrypted",true)
+        assertNull(select())
+    }
+
+    @Test fun fileInfoAcceptsBothEnvelopesButNeverAnError() {
+        val audio = JSONObject().put("trackId",42).put("quality","lossless").put("codec","flac-mp4")
+            .put("transport","raw").put("url","https://a.strm.yandex.net/song")
+        val response = JSONObject().put("downloadInfo",audio)
+        val wrapped = JSONObject().put("result",response)
+        for (body in listOf(response,wrapped)) assertEquals("FLAC",losslessFile(body,"42",QualityMode.FLAC)?.codec)
+        wrapped.put("error","not-allowed")
+        assertNull(losslessFile(wrapped,"42",QualityMode.FLAC))
+    }
+
     @Test fun codecAndFallback() {
         val options=JSONArray().put(offer("aac",128)).put(offer("mp3",320))
         assertEquals("MP3",streamChoice(options,QualityMode.AUTO)?.codec)

@@ -27,10 +27,19 @@ internal fun accountCard(status: JSONObject, uid: String): AccountCard? {
     return AccountCard(name,avatar,status.optJSONObject("plus")?.opt("hasPlus") as? Boolean)
 }
 
+private const val SIGNATURE_REQUIRED = "Для Lossless требуется подпись клиента Яндекс Музыки."
+
+internal fun missingSignature(body: String): Boolean {
+    val lower=body.lowercase()
+    return Regex("""\bsign(?:ature)?\b""").containsMatchIn(lower) &&
+        ("missing" in lower || "required" in lower)
+}
+
 object MusicApi {
     @Volatile var profile: String? = null
         private set
     fun selectAccount(uid: String?) {
+        unavailable=null
         profile = uid?.let { java.util.UUID.nameUUIDFromBytes("profile-$it".toByteArray()).toString() }
     }
     private const val base = "https://api.music.yandex.ru/"
@@ -208,11 +217,49 @@ object MusicApi {
         return streamEntries(result,id)
     }
 
+    // A missing client signature is independent of the track. Retry on account
+    // change or a new process, without retaining any server response or URL.
+    @Volatile private var unavailable: String? = null
+
+    private fun requestLossless(id: String, quality: QualityMode, owner: String): Stream {
+        if (unavailable==owner) throw MusicFailure(SIGNATURE_REQUIRED)
+        val params=mapOf("trackId" to id,"quality" to "lossless","codecs" to "flac,flac-mp4",
+            "transports" to "raw","ts" to (System.currentTimeMillis()/1000).toString())
+        val request=call("get-file-info",params)
+        request.timeout().timeout(3,TimeUnit.SECONDS)
+        request.execute().use { r ->
+            if (!r.isSuccessful) {
+                if(r.code==400 && missingSignature(r.peekBody(4096).string())) {
+                    if(profile==owner) unavailable=owner
+                    throw MusicFailure(SIGNATURE_REQUIRED)
+                }
+                throw MusicFailure(when(r.code) {
+                    401 -> "Проверьте вход в Яндекс Музыку."
+                    403 -> "Яндекс не разрешил доступ к Lossless."
+                    else -> "Запрос Lossless отклонён (HTTP ${r.code})."
+                })
+            }
+            val result=JSONObject(r.body.string())
+            return losslessFile(result,id,quality)
+                ?: throw MusicFailure("Яндекс не вернул прямой FLAC для этой записи.")
+        }
+    }
+
     internal fun resolve(id: String, quality: QualityMode): Stream {
-        val options = direct(id,quality)
-        return streamChoice(options,quality) ?: throw MusicFailure(
+        if (!id.matches(Regex("[0-9]{1,20}"))) throw MusicFailure("Некорректный трек")
+        val owner=profile
+        val issue=if(owner!=null && (quality==QualityMode.AUTO || quality==QualityMode.FLAC)) {
+            try { return requestLossless(id,quality,owner) }
+            catch (e: MusicFailure) { e.reason }
+            catch (_: IOException) { "Не удалось проверить Lossless по сети." }
+            catch (_: JSONException) { "Не удалось прочитать ответ Lossless." }
+        } else null
+        val options=direct(id,quality)
+        val selected=streamChoice(options,quality) ?: throw MusicFailure(
             if (options.objects().any { it.optBoolean("preview") }) "Доступен только фрагмент. Проверьте вход и подписку"
             else "Нет доступного потока для этой записи")
+        if(issue==null || selected.codec=="FLAC") return selected
+        return Stream(selected.url,selected.codec,selected.offer.copy(reason="$issue Играет ${selected.codec}."))
     }
 
     internal suspend fun download(id: String, quality: QualityMode, save: suspend (java.io.InputStream,String)->Unit) {
